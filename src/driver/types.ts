@@ -1,9 +1,5 @@
 // Flightplan — the Driver interface + supporting types.
 //
-// This module defines the ONE boundary between Flightplan and browser-pilot. The rest of
-// the codebase programs against the `Driver` INTERFACE only; it never imports browser-pilot
-// directly. If browser-pilot changes, only `src/driver/*` changes.
-//
 // Canonical references: PLAN.md §3 (driver lifecycle table, connect-config discriminated
 // union, wrapped method surface, gotchas-as-defaults) and §4 (the `Strategy` mapping table).
 // Source of truth for the browser-pilot API surface:
@@ -12,15 +8,8 @@
 // ---------------------------------------------------------------------------------------
 // Re-export policy
 // ---------------------------------------------------------------------------------------
-// browser-pilot's exported types are re-exported HERE (and again from `./index.ts`) so the
-// rest of Flightplan imports browser-pilot shapes ONLY through the driver. The two
-// exceptions are `FailureReason` and `FailureHint`: both are referenced by `StepResult`
-// but are *not* exported from the browser-pilot package root (they are
-// `ae-forgotten-export`s — see browser-pilot/etc/browser-pilot.api.md:1237 and :530). We
-// therefore re-declare `FailureReason` locally as the documented literal union
-// (FINDINGS_browser-pilot §6) and expose the failure-hint shape structurally. This is the
-// single justified place where the browser-pilot type surface is reconstructed rather than
-// imported (see the report / `any`-cast notes). No `any` is used to do it.
+// The driver exposes shared browser-pilot types here and from `./index.ts`. Field types
+// such as `FailureReason` are derived from browser-pilot's exported result types.
 
 import type {
   AwaitReplyOptions as BpAwaitReplyOptions,
@@ -176,7 +165,20 @@ export interface DispatchMetadata {
   anchor?: string;
 }
 
-/** The result of one batch step, including optional dispatch-safety metadata. */
+/**
+ * The result of one batch step, including optional dispatch-safety metadata.
+ *
+ * The escalation ladder uses these fields.
+ *  - `selectorUsed?: string` — which selector in the ordered array actually resolved (L1
+ *    reads this to learn the winning strategy; feed it to `selectorUsedToStrategy`).
+ *  - `failureReason?: FailureReason` — structured failure category (cheap escalation signal:
+ *    `covered` → dismiss-overlay repair, `disabled` → wait/retry, `missing` → re-resolve).
+ *  - `coveringElement?: { tag; id?; className? }` — the element blocking a `covered` click.
+ *  - `failedSelectors?` — only meaningful on total failure; usually undefined on success.
+ *  - `outcomeStatus?` / `retrySafe?` / `matchedConditions?` — outcome-condition evaluation.
+ *  - `screenshotPath?` — ONLY populated when `batch(steps, { record })` is configured;
+ *    `page.screenshot()` otherwise returns base64 in-memory (FINDINGS §7).
+ */
 export type StepResult = BpStepResult & DispatchMetadata;
 
 /** Browser-pilot outcome-condition evidence, re-exported at the driver boundary. */
@@ -188,46 +190,8 @@ export type BatchResult = Omit<BpBatchResult, "steps"> & { steps: StepResult[] }
 /** Options for `batch()` (`onFail`, `record`, `timeout`). */
 export type BatchOptions = BpBatchOptions;
 
-/**
- * The per-step outcome from a batch. The fields the escalation ladder cares about:
- *  - `selectorUsed?: string` — which selector in the ordered array actually resolved (L1
- *    reads this to learn the winning strategy; feed it to `selectorUsedToStrategy`).
- *  - `failureReason?: FailureReason` — structured failure category (cheap escalation signal:
- *    `covered` → dismiss-overlay repair, `disabled` → wait/retry, `missing` → re-resolve).
- *  - `coveringElement?: { tag; id?; className? }` — the element blocking a `covered` click.
- *  - `failedSelectors?` — only meaningful on total failure; usually undefined on success.
- *  - `outcomeStatus?` / `retrySafe?` / `matchedConditions?` — outcome-condition evaluation.
- *  - `screenshotPath?` — ONLY populated when `batch(steps, { record })` is configured;
- *    `page.screenshot()` otherwise returns base64 in-memory (FINDINGS §7).
- */
-/**
- * The structured failure category on `StepResult.failureReason`. browser-pilot does NOT
- * export the `FailureReason` symbol from its package root (it is an `ae-forgotten-export`,
- * see browser-pilot/etc/browser-pilot.api.md:1237), so this is re-declared from the
- * documented set in FINDINGS_browser-pilot §6. It is kept structurally compatible with
- * `NonNullable<StepResult['failureReason']>` via the compile-time assertion below.
- */
-export type FailureReason =
-  | "missing"
-  | "hidden"
-  | "covered"
-  | "disabled"
-  | "readonly"
-  | "detached"
-  | "replaced"
-  | "notEditable"
-  | "timeout"
-  | "navigation"
-  | "cdpError"
-  | "unknown";
-
-// Compile-time guard: our re-declared FailureReason must remain assignable to whatever
-// browser-pilot actually types `StepResult.failureReason` as. If browser-pilot widens or
-// renames the union, this line fails typecheck and forces us to update the boundary.
-type _FailureReasonIsCompatible =
-  FailureReason extends NonNullable<BpStepResult["failureReason"]> ? true : never;
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-const _failureReasonCheck: _FailureReasonIsCompatible = true;
+/** Keep the driver in sync with the installed browser-pilot contract. */
+export type FailureReason = NonNullable<BpStepResult["failureReason"]>;
 
 /** The covering-element shape on `StepResult.coveringElement` (a `covered` failure). */
 export type CoveringElement = NonNullable<BpStepResult["coveringElement"]>;
@@ -531,7 +495,7 @@ export interface RankedCandidate {
 // structurally identical to browser-pilot's native `RankedCandidate` / `CandidateStrategy`, so
 // `resolveAll`'s 1:1 field mapping is total and consumers can switch to the native shape with no
 // adaptation. If browser-pilot widens/renames either, one of these fails typecheck and forces a
-// boundary update (same discipline as `_FailureReasonIsCompatible`).
+// boundary update.
 type _RankedCandidateMatchesBp = RankedCandidate extends BpRankedCandidate
   ? BpRankedCandidate extends RankedCandidate
     ? true

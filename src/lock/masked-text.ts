@@ -143,7 +143,7 @@ function matchesIgnore(node: SnapshotNode, role: string, ignore: Set<string>): b
   if (
     ignore.has(role) ||
     ignore.has(name) ||
-    ignore.has(node.ref) ||
+    (node.ref !== undefined && ignore.has(node.ref)) ||
     ignore.has(`${role}/${name}`)
   ) {
     return true;
