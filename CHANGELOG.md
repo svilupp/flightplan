@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0] - 2026-12-15
+
+- Keep section labels available to child controls when a browser-pilot snapshot
+  omits the parent’s ref. Ignore rules can still match the parent by role or name.
+- Derive driver failure reasons from the installed browser-pilot version so new
+  reasons such as `ambiguous_target` work without a separate Flightplan type update.
+  The browser-pilot dependency remains `^0.8.0`.
+
 ## [0.6.1] - 2026-11-26
 
 - Add a [browser walkthrough guide](docs/BROWSER_PILOT_INTEGRATION.md#record-a-browser-walkthrough)
