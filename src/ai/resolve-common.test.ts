@@ -67,6 +67,19 @@ describe("buildAncestorContextMap", () => {
     expect(map.has("e7")).toBe(false);
   });
 
+  test("indexes a referenced child with context from its ref-less group", () => {
+    const group = {
+      role: "group",
+      name: "Billing address",
+      ref: "e1",
+      children: [{ role: "button", name: "Save", ref: "e2" }],
+    };
+    // The locked browser-pilot types require a ref. Newer snapshots can omit it.
+    Reflect.deleteProperty(group, "ref");
+
+    expect([...buildAncestorContextMap([group])]).toEqual([["e2", "Billing address"]]);
+  });
+
   test("joins nested named ancestors, nearest-most-specific last, capped at 2", () => {
     const nested: SnapshotNode[] = [
       {

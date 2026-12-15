@@ -157,11 +157,27 @@ describe("computeMaskedTextHash — ignore_regions (Layer 2)", () => {
     expect(computeMaskedTextHash(after)).not.toBe(computeMaskedTextHash(before));
   });
 
-  test("matches a role/name/ref ignore selector too (no CSS on a11y nodes)", () => {
-    const before = snap([{ role: "timerish", ref: "n1", name: "1" }]);
-    const after = snap([{ role: "timerish", ref: "n1", name: "2" }]);
-    const opts = { ignoreRegions: ["timerish"] }; // bare role match
-    expect(computeMaskedTextHash(after, opts)).toBe(computeMaskedTextHash(before, opts));
+  test("matches ignore selectors on a group without a ref and its referenced child", () => {
+    const group = {
+      role: "group",
+      name: "Order summary",
+      ref: "n1",
+      children: [{ role: "button", ref: "n2", name: "Save" }],
+    };
+    // The locked browser-pilot types require a ref. Newer snapshots can omit it.
+    Reflect.deleteProperty(group, "ref");
+    const snapshot = snap([group]);
+    const fullHash = computeMaskedTextHash(snapshot);
+    const groupHash = computeMaskedTextHash(snap([{ ...group, children: [] }]));
+
+    expect(fullHash).not.toBe(groupHash);
+    expect(computeMaskedTextHash(snapshot, { ignoreRegions: ["undefined"] })).toBe(fullHash);
+    expect(computeMaskedTextHash(snapshot, { ignoreRegions: ["n2"] })).toBe(groupHash);
+
+    const emptyHash = computeMaskedTextHash(snap([]));
+    for (const selector of ["group", "Order summary", "group/Order summary"]) {
+      expect(computeMaskedTextHash(snapshot, { ignoreRegions: [selector] })).toBe(emptyHash);
+    }
   });
 });
 

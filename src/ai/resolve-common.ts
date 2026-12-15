@@ -140,10 +140,9 @@ const CONTEXT_ROLES = new Set([
 const MAX_CONTEXT_ANCESTORS = 2;
 
 /**
- * Build a `ref -> context` lookup by walking `accessibilityTree` once and, for every node,
- * recording the nearest named ancestor(s) (per `CONTEXT_ROLES`) on the way down. Human-readable
- * text only (no selectors) — this is what lets L2 disambiguate visually-identical candidates by
- * "surrounding context" (P6 plan item #3).
+ * Build a `ref -> context` lookup by walking `accessibilityTree` once. Record the nearest named
+ * context for each node with a ref. Nodes without refs can still supply context to descendants.
+ * This human-readable context lets L2 disambiguate visually identical candidates (P6 plan item #3).
  *
  * Real-world markup rarely wraps a heading + its section's controls in a landmark element with
  * an accessible name (e.g. plain `<div class="panel"><h3>Billing address</h3>…<button>Save
@@ -171,7 +170,7 @@ export function buildAncestorContextMap(tree: SnapshotNode[]): Map<string, strin
         nextAncestors = [...ancestors, sectionHeading];
       }
 
-      if (nextAncestors.length) {
+      if (node.ref && nextAncestors.length) {
         map.set(node.ref, nextAncestors.slice(-MAX_CONTEXT_ANCESTORS).join(" > "));
       }
       if (node.children?.length) walk(node.children, nextAncestors);
