@@ -202,11 +202,22 @@ test.each([
 ])(
   "shadow preserves baseline success with $name",
   async ({ sink, cap, funded, baselineCost, maxCalls }) => {
-    const { MockDriver, makeSnapshot, makeRankedCandidate, makeSuccessBatch } = await import(
-      "../driver/index.ts"
-    );
+    const {
+      MockDriver,
+      makeSnapshot,
+      makeInteractiveElement,
+      makeRankedCandidate,
+      makeSuccessBatch,
+    } = await import("../driver/index.ts");
     const driver = new MockDriver();
-    driver.setSnapshot(makeSnapshot({ interactiveElements: [] }));
+    driver.setSnapshot(
+      makeSnapshot({
+        interactiveElements: [
+          makeInteractiveElement({ ref: "e1", role: "button", name: "First" }),
+          makeInteractiveElement({ ref: "e2", role: "button", name: "Second" }),
+        ],
+      }),
+    );
     driver.setResolveAll([
       makeRankedCandidate({ role: "button", ref: "e1", name: "First" }),
       makeRankedCandidate({ role: "button", ref: "e2", name: "Second" }),

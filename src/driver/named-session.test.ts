@@ -73,7 +73,7 @@ test("competing borrow fails without allocating replacement or detaching owner",
   const first = adapter.factory(config),
     second = adapter.factory(config);
   await first.connect(config);
-  expect(second.connect(config)).rejects.toThrow("session_busy");
+  await expect(second.connect(config)).rejects.toThrow("session_busy");
   expect(o.counters().acquisitions).toBe(1);
   expect(o.counters().detaches).toBe(0);
   await first.teardown();
@@ -83,7 +83,7 @@ test("unfenced borrower is rejected and detaches the acquired wrapper", async ()
   const adapter = namedSessionDriverFactory(
     async () => ({ ...(await o.borrow()), exclusive: false }) as unknown as NamedSessionBorrow,
   );
-  expect(adapter.factory(config).connect(config)).rejects.toThrow("CAPABILITY");
+  await expect(adapter.factory(config).connect(config)).rejects.toThrow("CAPABILITY");
   expect(o.counters().detaches).toBe(1);
 });
 test("failed handback remains unknown but always detaches", async () => {
@@ -96,7 +96,7 @@ test("failed handback remains unknown but always detaches", async () => {
   }));
   const driver = adapter.factory(config);
   await driver.connect(config);
-  expect(driver.teardown()).rejects.toThrow("target disappeared");
+  await expect(driver.teardown()).rejects.toThrow("target disappeared");
   expect(adapter.handback().status).toBe("unknown");
   expect(o.counters().detaches).toBe(1);
 });
@@ -105,7 +105,7 @@ test("installed missing BP public borrowing API fails with no reconnect fallback
     borrowNamedSession?: unknown;
   };
   if (!module.borrowNamedSession)
-    expect(
+    await expect(
       nativeNamedSessionBorrower({ session: "work", targetPolicy: "selected" }),
     ).rejects.toThrow("BP_NAMED_SESSION_UNAVAILABLE");
 });

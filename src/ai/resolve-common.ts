@@ -9,8 +9,7 @@
 // unchanged. This module factors that shared spine.
 
 import type { SnapshotNode } from "browser-pilot";
-import type { InteractiveElement } from "../driver/index.ts";
-import { selectorUsedToStrategy } from "../driver/index.ts";
+import type { InteractiveElement, PageSnapshot } from "../driver/index.ts";
 import { normalizeTarget } from "../flow/normalize-target.ts";
 import type { Step } from "../flow/types.ts";
 import { dispatchResolved, mayHaveDispatched } from "../ladder/dispatch.ts";
@@ -23,6 +22,10 @@ import type {
 import { buildHandoff, durableSelectorForElement, strategyForElement } from "../ladder/index.ts";
 import { actionVerbForStep, buildBatchStep } from "../ladder/l1.ts";
 import { capturePageSignature } from "../ladder/page-signature.ts";
+import { attemptRepair, mapFailureReason } from "../ladder/repair.ts";
+import { exactNamedSelector, resolveSelectorToElement } from "../ladder/revalidate.ts";
+import { buildStrategyArray, confirmedSelectors } from "../ladder/strategy-array.ts";
+import { matchTarget, targetSnapshotOptions } from "../ladder/target-matcher.ts";
 import type { LadderTier } from "../ladder/types.ts";
 
 /** The NL query text used for fuzzy matching + the model prompt. */
@@ -224,6 +227,7 @@ export function buildCandidatePacket(
 
 /** The freshly-gathered resolution inputs for an AI tier. */
 export interface GatheredCandidates {
+  snapshot: PageSnapshot;
   elements: InteractiveElement[];
   ranked: RankedCandidate[];
   signatureBasis: { sig: string; url: string };
@@ -249,7 +253,7 @@ export async function gatherCandidates(
   // AI tiers NEVER trust stale L1 handoff refs (PLAN.md §5 Phase 4 "Re-snapshot"). Ask for
   // `attributes: true` so browser-pilot enriches `interactiveElements` with real DOM attributes
   // (testid/label/id/…), letting native ranking surface testid/label candidates.
-  const snapshot = await ctx.driver.snapshot({ attributes: true });
+  const snapshot = await ctx.driver.snapshot(targetSnapshotOptions(intentText));
   const elements = snapshot.interactiveElements;
   // Rank via the driver's NATIVE `resolveAll` over THIS snapshot (a pure L1 race — executes
   // nothing). The returned `RankedCandidate[]` is the SAME `{ ref?/role/name/selector/strategy/
@@ -263,14 +267,11 @@ export async function gatherCandidates(
   });
   const signatureBasis = await capturePageSignature(ctx.driver, snapshot);
   const contextByRef = buildAncestorContextMap(snapshot.accessibilityTree);
-  return { elements, ranked, signatureBasis, intentText, action, contextByRef };
+  return { snapshot, elements, ranked, signatureBasis, intentText, action, contextByRef };
 }
 
 /**
- * Act on a confidently-chosen candidate (mirrors L1: ordered `[durableSelector, ref:eN]` array →
- * `driver.batch`). Returns the SAME success `StepExecution` shape as L1 (tagged `tier`), or an
- * escalating result when the action failed / was ambiguous. Carries the chosen candidate `name`
- * as `pinnedLabel` (for Round-2 `ai_pick` labeling).
+ * Act on the chosen snapshot element through its ref. Durable selectors are lock evidence.
  */
 export async function actOnPick(
   step: Step,
@@ -279,6 +280,7 @@ export async function actOnPick(
     tier: LadderTier;
     chosen: RankedCandidate;
     elements: InteractiveElement[];
+    snapshot?: PageSnapshot;
     ranked: RankedCandidate[];
     signatureBasis: { sig: string; url: string };
     intentText: string;
@@ -286,7 +288,32 @@ export async function actOnPick(
   },
 ): Promise<StepExecution> {
   const { tier, chosen, elements, ranked, signatureBasis, intentText, action } = args;
-  const element = elements.find((e) => e.ref === chosen.ref);
+  if (ctx.driver.currentFrame() !== null)
+    return {
+      ok: false,
+      tier,
+      escalate: false,
+      dispatchState: "not_dispatched",
+      error: `step ${step.id}: add an explicit selector for the target in the selected frame`,
+    };
+  const element = chosen.ref
+    ? elements.find((candidate) => candidate.ref === chosen.ref)
+    : resolveSelectorToElement(chosen.selector, elements);
+  const { nl } = normalizeTarget("target" in step ? step.target : undefined);
+  if (
+    !element?.ref ||
+    (args.snapshot && !matchTarget(nl, action, args.snapshot).matchesContext(element))
+  ) {
+    return {
+      ...escalateExecution(tier, {
+        ranked,
+        intentText,
+        action,
+        error: "AI choice no longer identifies one element",
+      }),
+      dispatchState: "not_dispatched",
+    };
+  }
 
   // Discriminating durable-selector context (icon-editor COLD persistence, Fix 1). Pass the snapshot's
   // interactive elements as SIBLINGS *and* the author-declared attribute-hook names (`[resolve]
@@ -297,7 +324,7 @@ export async function actOnPick(
   // the index can shift), and both are L0-replayable so a subsequent WARM run resolves the SAME icon
   // deterministically at L0 with NO vision. Additive + backward-compatible: when no attribute names
   // are declared (`resolveAttributes` absent/empty) the positional path applies exactly as before, and
-  // a NAMED element is unaffected (it still yields `role:Role:Name`). The SAME context feeds
+  // a NAMED element is unaffected (it still yields `role:Role:=Name`). The SAME context feeds
   // `strategyForElement` + `durableSelectorForElement` below so the learned strategy label + selector
   // stay in agreement (a `[data-cmd=…]` hook rides the cheap `testid` tier).
   const attributeNames = ctx.resolveAttributes;
@@ -306,23 +333,20 @@ export async function actOnPick(
       ? { siblings: elements, attributeNames }
       : { siblings: elements };
 
-  // Build the ordered selector array REF-FIRST. Unlike L1 (whose candidate carries a UNIQUE durable
-  // selector, so selector-first is safe), an AI-tier pick's `chosen.selector` comes from native
-  // ranking and, for a NAMELESS icon element, is the bare NON-UNIQUE `role:<role>` (e.g. `role:button`).
-  // The model chose THIS specific element by index off a FRESH snapshot taken microseconds earlier
-  // (the page is unchanged), so `ref:eN` is authoritative and non-stale — it MUST be probed first.
-  // browser-pilot's `findElement` honors caller ORDER, so a selector-first array would resolve the
-  // FIRST same-role element and return before the ref is ever tried (the candidate-ordering bug).
-  // `chosen.selector` stays as the fallback for a somehow-unresolvable/stale ref; when there is no
-  // ref at all we emit just the selector (never `ref:undefined`).
-  const selectors = chosen.ref ? [`ref:${chosen.ref}`, chosen.selector] : [chosen.selector];
-  const batchStep = buildBatchStep(step, action, selectors);
+  const inferredSelector = exactNamedSelector(chosen.selector);
+  const selector = `ref:${element.ref}`;
+  const batchStep = buildBatchStep(step, action, [selector]);
   const dispatched = await dispatchResolved(
-    ctx.driver,
+    ctx,
     [batchStep],
     { onFail: "stop" },
     {
       allowed: true,
+      approval: {
+        element,
+        snapshotOptions: targetSnapshotOptions(nl),
+        matches: (snapshot, current) => matchTarget(nl, action, snapshot).matchesContext(current),
+      },
     },
   );
   const sr = dispatched.stepResult;
@@ -331,7 +355,7 @@ export async function actOnPick(
     !!sr &&
     sr.success &&
     sr.outcomeStatus !== "ambiguous" &&
-    dispatched.dispatchState !== "not_dispatched";
+    dispatched.dispatchState === "dispatched";
   if (!succeeded) {
     const exec: StepExecution = {
       ok: false,
@@ -351,32 +375,30 @@ export async function actOnPick(
       handoff: buildHandoff({ intent: intentText, action, ranked }),
       error:
         sr?.error ??
+        dispatched.retryReason ??
         (mayHaveDispatched(dispatched.dispatchState)
           ? `${tier}: chosen candidate result was post-dispatch/uncertain; stopping without replay`
           : `${tier}: chosen candidate did not resolve/act`),
     };
-    if (sr?.failureReason !== undefined) exec.failureReason = sr.failureReason;
+    if (dispatched.failureReason !== undefined) exec.failureReason = dispatched.failureReason;
     if (sr?.coveringElement !== undefined) exec.coveringElement = sr.coveringElement;
+    if (exec.escalate && mapFailureReason(exec.failureReason) === "missing") {
+      const repaired = await attemptRepair(
+        step,
+        {
+          ...exec,
+          approvedTarget: { selector, strategy: "structural_fingerprint", element },
+        },
+        ctx,
+      );
+      if (repaired.execution.ok || !repaired.execution.escalate) return repaired.execution;
+    }
     return exec;
   }
 
-  // Learn the winning strategy + a DURABLE selector (mirrors L1 `learnFromResult`).
-  let strategy = chosen.strategy;
-  let durableSelector = chosen.selector;
+  const strategy = strategyForElement(element, durableCtx);
+  const durableSelector = durableSelectorForElement(element, durableCtx) ?? inferredSelector;
   const selectorUsed = sr.selectorUsed;
-  if (selectorUsed) {
-    const mapped = selectorUsedToStrategy(selectorUsed);
-    if (mapped !== null) {
-      strategy = mapped;
-      durableSelector = selectorUsed;
-    } else if (element) {
-      strategy = strategyForElement(element, durableCtx);
-      durableSelector = durableSelectorForElement(element, durableCtx) ?? chosen.selector;
-    }
-  } else if (element) {
-    strategy = strategyForElement(element, durableCtx);
-    durableSelector = durableSelectorForElement(element, durableCtx) ?? chosen.selector;
-  }
 
   const exec: StepExecution = {
     ok: true,
@@ -384,6 +406,13 @@ export async function actOnPick(
     strategy,
     durableSelector,
     candidates: ranked,
+    confirmedStrategies: confirmedSelectors(
+      [{ selector: durableSelector, strategy }, ...buildStrategyArray(element, action)],
+      element,
+      elements,
+    )
+      .filter(({ selector }) => !selector.startsWith("ref:"))
+      .map(({ selector, strategy }) => ({ selector, kind: strategy })),
     escalate: false,
     dispatchState: dispatched.dispatchState,
     retrySafe: dispatched.retrySafe,
@@ -417,6 +446,7 @@ export function escalateExecution(
     tier,
     candidates: args.ranked,
     escalate: true,
+    dispatchState: "not_dispatched",
     handoff: buildHandoff({ intent: args.intentText, action: args.action, ranked: args.ranked }),
     error: args.error,
   };

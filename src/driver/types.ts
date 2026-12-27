@@ -46,7 +46,10 @@ import type { Strategy } from "../types.ts";
  * `[data-backend-node-id="N"]` — NOT a usable DOM selector; resolve by `ref:eN` within a
  * cycle, never persist it (PLAN.md §3 gotchas / FINDINGS §3).
  */
-export type PageSnapshot = BpPageSnapshot;
+export type PageSnapshot = BpPageSnapshot & {
+  /** Nearest target container by ref. Null means the control is outside any container. */
+  targetContainers?: ReadonlyMap<string, string | null>;
+};
 
 /**
  * The live-DOM state of an arbitrary selector, from browser-pilot's `Page.elementState`. Unlike
@@ -229,8 +232,14 @@ export type { ConnectAttachConfig, ConnectConfig, ConnectLaunchConfig } from "..
  */
 export interface SnapshotOpts {
   roles?: string[];
+  /** Time allowed for retrying navigation conflicts, up to 3000 ms. Zero takes one reading. */
+  retryTimeoutMs?: number;
+  /** Lean snapshots default to the current document. Attribute-enriched snapshots default to main. */
+  scope?: "current" | "main";
   /** Opt-in DOM-attribute enrichment (Phase 7 Change 3a). Default off. */
   attributes?: boolean;
+  /** Read the nearest DOM containers for targets with contextual qualifiers. */
+  targetContainers?: boolean;
   /**
    * EXTRA DOM attribute names to capture onto `InteractiveElement.attributes` beyond the built-in
    * set (`data-testid`/`data-test`/`data-qa`/`id`/`class`/`name`/`type`), forwarded to
@@ -388,13 +397,15 @@ export interface EvalOptions {
  * `dispatchState`: `"frame"` means the frame itself could never be entered — nothing ran, so the
  * step is cleanly `not_dispatched`; `"script"` means the frame WAS entered and the script started
  * executing before throwing — its side effects (if any) are unknown, so the step is `"uncertain"`,
- * mirroring the emit case's `dispatched-unconfirmed`. Omitted on `ok: true`.
+ * mirroring the emit case's `dispatched-unconfirmed`. A `"restore"` failure carries the
+ * dispatch evidence from the completed script attempt.
  */
 export interface EvalResult {
   ok: boolean;
   value?: unknown;
   error?: string;
-  phase?: "frame" | "script";
+  phase?: "frame" | "script" | "restore";
+  dispatchState?: DispatchState;
 }
 
 /** Options for `Driver.screenshot()`. Returns base64 (FINDINGS §7). */
@@ -442,6 +453,8 @@ export interface SignatureOpts {
    * This is the boundary form of browser-pilot's `stateSignatureChanges` `mode?: 'text'|'structure'`.
    */
   mode?: "text" | "structure";
+  /** Reuse the captured tree and its ref identities when hashing structure. */
+  snapshot?: PageSnapshot;
   /**
    * Structural masking selectors, forwarded to browser-pilot's `captureStructureSignature`
    * `maskSelectors` (L0 cache-hit quality — Layer 2 `[cache] ignore_regions`). Only meaningful for
@@ -653,8 +666,7 @@ export interface Driver {
    */
   goto(url: string, opts?: GotoOpts): Promise<void>;
 
-  /** The current page URL (browser-pilot `page.url()`). Used for the L0 `match.url_glob` gate
-   * and for run context (`ResolveContext.currentUrl`). Throws if called before `connect()`. */
+  /** URL of the current document, including a selected iframe. Throws before `connect()`. */
   currentUrl(): Promise<string>;
 
   // --- frame switching (same-origin iframe / OOPIF context) ---
@@ -664,15 +676,12 @@ export interface Driver {
    * SUBSEQUENT page ops — `snapshot`/`batch`/`click`/`fill`/`elementState`/assertions — resolve
    * INSIDE that frame. `selector` identifies the `<iframe>` ELEMENT in the CURRENT document (an
    * ordered CSS/attribute/`ref:`/`role:`/`text:` selector list, tried in order). Delegates to
-   * browser-pilot's `Page.switchToFrame`. Returns `true` when the frame was entered; `false` when
-   * the iframe element could not be found / attached (a clean step failure — never a throw).
+   * browser-pilot's `Page.switchToFrame`. Returns `true` on entry and `false` when the iframe
+   * could not be found. An unverifiable frame selection fails before input.
    *
-   * Frame context is STATEFUL: it persists across ops until {@link switchToMain}, a {@link goto}
-   * navigation, or {@link teardown} — all of which reset to the top document. IMPORTANT: the driver
-   * keeps in-frame resolution working ACROSS snapshots. browser-pilot's `snapshot()` reads the
-   * top-document accessibility tree and, as a side effect, invalidates the active frame root; the
-   * driver therefore re-establishes the frame around each snapshot so the next in-frame action does
-   * not silently mis-resolve against the parent document.
+   * Frame context persists until {@link switchToMain}, {@link goto}, or {@link teardown}. The
+   * driver restores that same frame after a main-document snapshot or a navigation within the
+   * frame. A missing or replaced frame fails before input.
    */
   switchToFrame(selector: string | string[]): Promise<boolean>;
 

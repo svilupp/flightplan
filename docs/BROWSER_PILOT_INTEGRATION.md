@@ -91,12 +91,26 @@ to make the promoted lock read-only. A required heal is reported as drift and fa
 without writing the lock; rerun unlocked locally, review the new lock, then promote the pair.
 Frozen mode permits live fallback when no lock exists. CI that requires a promoted baseline must
 check that `<your-flow>.lock.toml` exists before running.
+Replay checks the bound target and uses previously confirmed selectors. New locks bind mixed
+locator lists to all resolved entries. If an old AI entry has a different control name, run unlocked
+with AI enabled to relearn it before frozen replay.
 
 ## Selector translation
 
-Flightplan targets are ordered locator lists: durable selectors first and one natural-language
-intent last. Only the natural-language entry is used as the fuzzy or AI intent; selectors feed the
-deterministic tier.
+Put durable selectors first and natural-language intent last in a locator list. The deterministic
+name fallback needs a unique full accessible name, label, or test ID. It ignores case, ordinary
+punctuation, spacing, and a leading article while preserving meaningful symbols such as `+` and
+`#`. A field can also match by its name attribute. A control in a row, list item
+or article must find target identifiers, and capitalized names after "for" or "of", in its
+nearest container. For controls
+outside those containers, identifiers can come from the page text or URL.
+
+Flightplan uses exact matching for learned names, such as `role:button:=Save` and `text:=Save`, and
+sends only the verified ref for a target it resolves. Author-written selectors retain their
+matching rules. After `switch_frame`, use an authored selector for that frame.
+
+Add an explicit dismiss step when a cover needs input. Flightplan gives transient covers up to
+`action_ms` to clear and reports a persistent cover before dispatch.
 
 | Browser-pilot value | Flightplan value | Rule |
 | --- | --- | --- |
@@ -207,8 +221,8 @@ is fail-closed: the tool must advertise `annotations.readOnlyHint = true`. Use `
 "idempotent"` or `"at_most_once"` only after reviewing the tool's mutation behavior. A failure
 before invocation is `not_dispatched` and retry-safe; once invocation begins, a rejection is
 reported as `uncertain` and Flightplan never automatically redispatches it. An at-most-once call
-with an unconfirmed result therefore becomes `inconclusive` unless a deterministic postcondition
-proves the outcome.
+with an unconfirmed result therefore becomes `inconclusive` unless all after-assertions pass and
+Flightplan observed at least one deterministic postcondition false before the call.
 
 Result assertions support a dot path plus either typed `equals` (string, number, boolean, or null) or
 `exists = true|false`. Result captures retain the structured value in memory for later templating,
@@ -427,8 +441,8 @@ Neither helper restores a crashed runner's program counter or provides CLI resta
 
 ## Package compatibility
 
-Flightplan 0.6 requires BP `^0.8.0`, including its named borrowing and typed owner APIs.
-Test a prerelease build with `bun run test:package /absolute/path/browser-pilot-0.8.0.tgz`.
+Flightplan 0.8 requires BP `^0.11.0`, including its named borrowing and typed owner APIs.
+Test a prerelease build with `bun run test:package /absolute/path/browser-pilot-0.11.0.tgz`.
 
 Release BP first, update the consumer lock from the registry, rerun packed API/runtime and
 named-owner fixtures, then release Flightplan.

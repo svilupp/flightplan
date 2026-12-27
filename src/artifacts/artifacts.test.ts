@@ -182,7 +182,7 @@ describe("JsonlWriter (generic primitive)", () => {
     const w = new JsonlWriter(path, nodeFileSystem);
     await w.write({ ok: true });
     await w.close();
-    expect(w.write({ ok: false })).rejects.toThrow(/write after close/);
+    await expect(w.write({ ok: false })).rejects.toThrow(/write after close/);
   });
 
   test("close is idempotent", async () => {

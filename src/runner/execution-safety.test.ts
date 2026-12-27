@@ -4,8 +4,17 @@ import { memoryFileSystem } from "../adapters/memory.ts";
 import { FakeClock } from "../assert/clock.ts";
 import { resolveConfigWithDefaults } from "../config/resolve.ts";
 import { MockDriver } from "../driver/mock-driver.ts";
-import { makeInteractiveElement, makeSnapshot, makeSuccessBatch } from "../driver/mock-fixtures.ts";
+import {
+  makeBatchResult,
+  makeFailureBatch,
+  makeInteractiveElement,
+  makeRankedCandidate,
+  makeSnapshot,
+  makeStepResult,
+  makeSuccessBatch,
+} from "../driver/mock-fixtures.ts";
 import { InvalidSelectorError } from "../driver/normalize-selector.ts";
+import { snapshotConflict } from "../driver/snapshot-retry.ts";
 import { lintText } from "../lint/lint.ts";
 import { runFlow } from "./runner.ts";
 
@@ -147,4 +156,250 @@ test("step IDs cannot escape the screenshot directory", async () => {
   expect(result.summary.screenshot_paths).toHaveLength(1);
   for (const path of result.summary.screenshot_paths)
     expect(dirname(path)).toBe(`${result.runDir}/screenshots`);
+});
+
+const write = '[[steps]]\nid="save"\ndo="click"\ntarget="Save"\neffect="at_most_once"\n';
+const confirmation = 'assert=[{type="visible",selector="css:#committed"}]';
+
+function saveButton(driver: MockDriver) {
+  driver.importRefMap({ e1: 101 });
+  driver.setSnapshot(
+    makeSnapshot({
+      interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Save" })],
+    }),
+  );
+  driver.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Save" })]);
+}
+
+for (const coverClears of [false, true]) {
+  test(`F3 waits for a ${coverClears ? "transient" : "persistent"} cover without sending dismissal input`, async () => {
+    const { driver, opts } = fixture(write);
+    saveButton(driver);
+    const cover = makeFailureBatch("covered", {
+      coveringElement: { tag: "button", id: "remove-all" },
+    });
+    driver.onBatch(() =>
+      coverClears && opts.clock.now() >= 20 ? makeSuccessBatch("ref:e1") : cover,
+    );
+    const result = await runFlow({
+      ...opts,
+      config: resolveConfigWithDefaults([{ timeouts: { action_ms: 100, settle_ms: 0 } }]),
+    });
+    expect(driver.callsTo("press")).toHaveLength(0);
+    expect(driver.callsTo("click")).toHaveLength(0);
+    expect(opts.clock.now()).toBeLessThanOrEqual(100);
+    expect(result.summary.steps[0]?.ok).toBe(coverClears);
+    if (!coverClears) {
+      expect(result.summary.steps[0]?.dispatchState).toBe("not_dispatched");
+      expect(result.summary.steps[0]?.error).toContain("remove-all");
+      expect(result.summary.steps[0]?.error).toContain("explicit dismiss step");
+    }
+  });
+}
+
+for (const before of ["true", "false", "unknown"] as const) {
+  test(`F4 an uncertain Save with a ${before} baseline requires fresh evidence`, async () => {
+    const { driver, opts } = fixture(write + confirmation);
+    saveButton(driver);
+    const events: string[] = [];
+    let sent = false;
+    driver.onElementState(() => {
+      events.push(sent ? "after" : "before");
+      if (!sent && before === "unknown") throw new Error("snapshot changed during observation");
+      const visible = sent || before === "true";
+      return {
+        exists: visible,
+        visible,
+        count: visible ? 1 : 0,
+        text: "",
+        value: null,
+        boundingBox: null,
+      };
+    });
+    driver.onBatch(() => {
+      sent = true;
+      events.push("dispatch");
+      return makeFailureBatch("timeout", { dispatchState: "uncertain" });
+    });
+    const result = await runFlow(opts);
+    expect(result.summary.verdict).toBe(before === "false" ? "passed" : "inconclusive");
+    expect(events).toEqual(["before", "dispatch", "after"]);
+    expect(opts.clock.now()).toBe(0);
+    expect(result.summary.steps[0]?.dispatchState).toBe("uncertain");
+  });
+}
+
+for (const reading of ["child-false", "child-true", "conflict"] as const) {
+  test(`F4 observes the selected frame before input (${reading})`, async () => {
+    const { driver, opts } = fixture(
+      '[[steps]]\nid="frame"\ndo="switch_frame"\ntarget="css:#frame"\n' +
+        '[[steps]]\nid="save"\ndo="click"\neffect="at_most_once"\ntarget="css:#save"\n' +
+        'assert=[{type="visible",selector="role:heading:Committed"}]',
+    );
+    let dispatched = false;
+    let preReads = 0;
+    driver.onSnapshot((options) => {
+      expect(driver.currentFrame()).toBe("#frame");
+      expect(options).toMatchObject({ scope: "current", retryTimeoutMs: 0 });
+      if (!dispatched) {
+        preReads++;
+        if (reading === "conflict") throw snapshotConflict();
+      }
+      return makeSnapshot({
+        accessibilityTree: [
+          {
+            role: "heading",
+            name: dispatched || reading === "child-true" ? "Committed" : "Pending",
+          },
+        ],
+      });
+    });
+    driver.onBatch(() => {
+      dispatched = true;
+      return makeFailureBatch("timeout", { dispatchState: "uncertain" });
+    });
+    const result = await runFlow(opts);
+    expect(preReads).toBe(1);
+    expect(result.summary.verdict).toBe(reading === "child-false" ? "passed" : "inconclusive");
+    expect(driver.callsTo("batch")).toHaveLength(1);
+  });
+}
+
+test("F4 a success flag with uncertain dispatch still needs evidence of a change", async () => {
+  const { driver, opts } = fixture(write + confirmation);
+  saveButton(driver);
+  driver.setElementState({
+    exists: true,
+    visible: true,
+    count: 1,
+    text: "",
+    value: null,
+    boundingBox: null,
+  });
+  driver.setBatchResult(
+    makeBatchResult([
+      makeStepResult({
+        success: true,
+        selectorUsed: "ref:e1",
+        dispatchState: "uncertain",
+        outcomeStatus: "success",
+      }),
+    ]),
+  );
+  const result = await runFlow(opts);
+  expect(result.summary.verdict).toBe("inconclusive");
+  expect(result.summary.steps[0]).toMatchObject({ ok: false, dispatchState: "uncertain" });
+  expect(driver.callsTo("batch")).toHaveLength(1);
+});
+
+test("F5 a vanished page after dispatch retains step evidence and is inconclusive", async () => {
+  const { driver, fs, opts } = fixture(write + confirmation);
+  saveButton(driver);
+  let writes = 0;
+  driver.onBatch(() => {
+    writes++;
+    return makeSuccessBatch("ref:e1");
+  });
+  driver.onElementState(() => {
+    if (writes > 0) throw new Error("Target closed");
+    return { exists: false, visible: false, count: 0, text: "", value: null, boundingBox: null };
+  });
+  const result = await runFlow(opts);
+  expect(result.summary.verdict).toBe("inconclusive");
+  expect(result.summary.inconclusive_reason).toContain("Target closed");
+  expect(result.summary.steps).toEqual([
+    expect.objectContaining({ stepId: "save", ok: false, dispatchState: "dispatched" }),
+  ]);
+  const runLog = await fs.readTextFile(`${result.runDir}/run.jsonl`);
+  expect(runLog).toContain('"dispatchState":"dispatched"');
+  expect(writes).toBe(1);
+});
+
+test("F4 a pre-input snapshot can renumber the ref without changing the approved element", async () => {
+  const { driver, opts } = fixture(write + 'assert=[{type="text",text="Committed"}]');
+  const element = makeInteractiveElement({ ref: "e1", role: "button", name: "Save" });
+  let observed = false;
+  let wrote = false;
+  driver.onSnapshot((options) => {
+    if (options?.attributes && !observed) {
+      driver.importRefMap({ e1: 101 });
+      return makeSnapshot({ interactiveElements: [element] });
+    }
+    driver.importRefMap({ e1: 102, e9: 101 });
+    if (options?.attributes)
+      return makeSnapshot({ interactiveElements: [{ ...element, ref: "e9" }] });
+    observed = true;
+    return makeSnapshot({ text: wrote ? "Committed" : "Pending" });
+  });
+  driver.onBatch((steps) => {
+    const selector = (steps[0]!.selector as string[])[0]!;
+    wrote = driver.exportRefMap()[selector.slice(4)] === 101;
+    expect(selector).toBe("ref:e9");
+    return makeSuccessBatch(selector);
+  });
+  const result = await runFlow(opts);
+  expect(result.summary.verdict).toBe("passed");
+  expect(wrote).toBe(true);
+  expect(driver.callsTo("batch")).toHaveLength(1);
+});
+
+for (const [verb, command, effect] of [
+  ["evaluate", 'expression="submit()"', "idempotent"],
+  ["eval", 'frame="#frame"\nscript="return submit()"', "idempotent"],
+  ["emit", 'channel="ws"\npayload="submit"', "at_most_once"],
+] as const) {
+  test(`F6 ${verb} records a lost acknowledgement without replaying the write`, async () => {
+    const { driver, opts } = fixture(
+      `[[steps]]\nid="send"\ndo="${verb}"\neffect="${effect}"\n${command}\non_fail={goto="self",max=2}`,
+    );
+    let sends = 0;
+    const loseAcknowledgement = () => {
+      sends++;
+      throw new Error("acknowledgement lost after write");
+    };
+    driver.onEvaluate(loseAcknowledgement);
+    driver.onEval(loseAcknowledgement);
+    driver.onEmit(loseAcknowledgement);
+    const result = await runFlow(opts);
+    expect(sends).toBe(1);
+    expect(result.summary.steps).toEqual([
+      expect.objectContaining({ stepId: "send", ok: false, dispatchState: "uncertain" }),
+    ]);
+    expect(result.summary.verdict).toBe(effect === "at_most_once" ? "inconclusive" : "failed");
+  });
+}
+
+test("F6 observe evaluations retain retries after a read error", async () => {
+  const { driver, opts } = fixture(
+    '[[steps]]\nid="read"\ndo="evaluate"\nexpression="document.title"\neffect="observe"\non_fail={goto="self",max=2}',
+  );
+  driver.enqueueEvaluateError(new Error("read failed"));
+  driver.setEvaluateResult("Ready");
+  const result = await runFlow(opts);
+  expect(result.summary.verdict).toBe("passed");
+  expect(driver.callsTo("evaluateExpression")).toHaveLength(2);
+});
+
+test("F6 successful evaluate, eval and press steps record dispatch", async () => {
+  const { driver, opts } = fixture(
+    '[[steps]]\nid="evaluate"\ndo="evaluate"\nexpression="true"\neffect="idempotent"\n' +
+      '[[steps]]\nid="eval"\ndo="eval"\nscript="return true"\neffect="idempotent"\n' +
+      '[[steps]]\nid="press"\ndo="press"\nkey="Enter"\neffect="idempotent"',
+  );
+  driver.setEvaluateResult(true);
+  const result = await runFlow(opts);
+  expect(result.summary.verdict).toBe("passed");
+  expect(result.summary.steps.map(({ dispatchState }) => dispatchState)).toEqual([
+    "dispatched",
+    "dispatched",
+    "dispatched",
+  ]);
+});
+
+test("F7 no candidates for a write is a definite pre-dispatch failure", async () => {
+  const { driver, opts } = fixture(write);
+  const result = await runFlow(opts);
+  expect(result.summary.verdict).toBe("failed");
+  expect(result.summary.steps[0]).toMatchObject({ ok: false, dispatchState: "not_dispatched" });
+  expect(driver.callsTo("batch")).toHaveLength(0);
 });

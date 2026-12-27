@@ -17,13 +17,22 @@ import {
 } from "./strategy-array.ts";
 
 describe("buildStrategyArray — §4 priority order, ref-first", () => {
+  test("quotes trailing name syntax when constructing exact fallbacks", () => {
+    const el = makeInteractiveElement({ ref: "e1", role: "button", name: "Save [2]" });
+    expect(buildStrategyArray(el, "click").map((entry) => entry.selector)).toEqual([
+      "ref:e1",
+      'role:button:="Save [2]"',
+      'text:="Save [2]"',
+    ]);
+  });
+
   test("interactive element (no attrs): ref first, then role_name, then scoped_text", () => {
     const el = makeInteractiveElement({ ref: "e1", role: "button", name: "Create order" });
     const arr = buildStrategyArray(el, "click");
     expect(arr.map((c) => c.selector)).toEqual([
       "ref:e1",
-      "role:button:Create order",
-      "text:Create order",
+      "role:button:=Create order",
+      "text:=Create order",
     ]);
     // ref entry is a short-circuit; durable strategies follow.
     expect(arr[1]?.strategy).toBe("role_name");
@@ -41,8 +50,8 @@ describe("buildStrategyArray — §4 priority order, ref-first", () => {
     expect(arr.map((c) => c.selector)).toEqual([
       "ref:e1",
       "[data-testid='create-order']",
-      "role:button:Create order",
-      "text:Create order",
+      "role:button:=Create order",
+      "text:=Create order",
     ]);
     expect(arr[1]?.strategy).toBe("testid");
   });
@@ -57,9 +66,9 @@ describe("buildStrategyArray — §4 priority order, ref-first", () => {
     const arr = buildStrategyArray(el, "fill");
     expect(arr.map((c) => c.selector)).toEqual([
       "ref:e1",
-      "role:textbox:Email",
+      "role:textbox:=Email",
       "[aria-label='Email address']",
-      "text:Email",
+      "text:=Email",
     ]);
     expect(arr[2]?.strategy).toBe("label");
   });
@@ -97,14 +106,14 @@ describe("testid derivation from enriched DOM attributes (Phase 7 Change 3a)", (
       name: "Save",
       attributes: { "data-test": "save-btn" },
     });
-    expect(testidSelectorForElement(dataTest)).toBe("[data-testid='save-btn']");
+    expect(testidSelectorForElement(dataTest)).toBe("[data-test='save-btn']");
     const dataQa = makeInteractiveElement({
       ref: "e2",
       role: "button",
       name: "Save",
       attributes: { "data-qa": "save-qa" },
     });
-    expect(testidSelectorForElement(dataQa)).toBe("[data-testid='save-qa']");
+    expect(testidSelectorForElement(dataQa)).toBe("[data-qa='save-qa']");
   });
 
   test("no testid attribute → not derivable (falls to role_name); synthetic selector never consulted", () => {
@@ -115,7 +124,7 @@ describe("testid derivation from enriched DOM attributes (Phase 7 Change 3a)", (
   });
 
   test("testid IS available from an author hint shaped like a testid", () => {
-    const cands = buildHintCandidates(["[data-testid='create-order']", "text:Create order"]);
+    const cands = buildHintCandidates(["[data-testid='create-order']", "text:=Create order"]);
     expect(cands[0]?.strategy).toBe("testid");
     expect(cands[1]?.strategy).toBe("scoped_text");
   });
@@ -163,7 +172,7 @@ describe("durableSelectorForElement — never a ref, always derivable", () => {
   test("derives role_name for a named interactive element with no testid", () => {
     const el = makeInteractiveElement({ ref: "e1", role: "button", name: "Submit" });
     const sel = durableSelectorForElement(el);
-    expect(sel).toBe("role:button:Submit");
+    expect(sel).toBe("role:button:=Submit");
     expect(sel?.startsWith("ref:")).toBe(false);
   });
 
@@ -181,7 +190,7 @@ describe("scopedTextSelectorForElement / structuralFingerprintForElement", () =>
       scopedTextSelectorForElement(
         makeInteractiveElement({ ref: "e1", role: "button", name: "Go" }),
       ),
-    ).toBe("text:Go");
+    ).toBe("text:=Go");
     expect(
       scopedTextSelectorForElement(makeInteractiveElement({ ref: "e1", role: "button", name: "" })),
     ).toBeUndefined();

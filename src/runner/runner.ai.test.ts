@@ -227,7 +227,7 @@ describe("runFlow AI — L1→L2 resolve + lock heal", () => {
 
     // The lock was rewritten: new winner promoted to the top of the portfolio, the stale one demoted.
     const healed = await loadLockFile(lockPath);
-    expect(healed.targets[0]?.strategies?.[0]?.selector).toBe("role:button:Create order");
+    expect(healed.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Create order");
     expect(healed.targets[0]?.strategies?.some((s) => s.selector === "role:button:OldOrder")).toBe(
       true,
     );
@@ -378,7 +378,7 @@ description = "ai_pick pin"
 [[steps]]
 id = "act"
 do = "ai_pick"
-target = "Primary action"
+target = "the Primary action button"
 `;
 
   function pickSnapshot() {
@@ -415,7 +415,7 @@ target = "Primary action"
     // The lock pinned the AI choice WITH its human-readable label (Gap 3).
     const pinned = await loadLockFile(lockPath);
     expect(pinned.targets[0]?.kind).toBe("ai_pick");
-    expect(pinned.targets[0]?.pinned_choice?.selector).toBe("role:button:Primary action");
+    expect(pinned.targets[0]?.pinned_choice?.selector).toBe("role:button:=Primary action");
     expect(pinned.targets[0]?.pinned_choice?.label).toBe("Primary action");
 
     // --- Run 2: identical page → L0 validates + replays the pin (no AI used at all). ---
@@ -806,7 +806,7 @@ description = "ai_pick pin via JEV"
 [[steps]]
 id = "act"
 do = "ai_pick"
-target = "Primary action"
+target = "the Primary action button"
 `;
     const { flowPath, outDir } = await writeFlow(AIPICK_FLOW);
     const lockPath = flowPath.replace(/\.toml$/i, ".lock.toml");
@@ -842,7 +842,7 @@ target = "Primary action"
 
     const pinned = await loadLockFile(lockPath);
     expect(pinned.targets[0]?.kind).toBe("ai_pick");
-    expect(pinned.targets[0]?.pinned_choice?.selector).toBe("role:button:Primary action");
+    expect(pinned.targets[0]?.pinned_choice?.selector).toBe("role:button:=Primary action");
     expect(pinned.targets[0]?.pinned_choice?.label).toBe("Primary action");
   });
 });

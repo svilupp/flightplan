@@ -40,6 +40,27 @@ export function normalizeSelectorArg(selector: string | string[]): string | stri
   return Array.isArray(selector) ? selector.map(normalizeSelector) : normalizeSelector(selector);
 }
 
+/** Read a colon-delimited name, including the exact marker and optional quotes. */
+export function selectorName(value: string): string {
+  return value
+    .trim()
+    .replace(/^=\s*/, "")
+    .replace(/^(['"])([\s\S]*)\1$/, "$2");
+}
+
+function nameLiteral(value: string): string {
+  // Quote a name that could be parsed as a positional or name suffix, or lose literal quotes.
+  return /\[[^\]]*\]$|^(['"])[\s\S]*\1$/.test(value.trim()) ? `"${value}"` : value;
+}
+
+export function exactRoleSelector(role: string, name: string, index?: number): string {
+  return `role:${role}:=${nameLiteral(name)}${index === undefined ? "" : `[${index}]`}`;
+}
+
+export function exactTextSelector(name: string, index?: number): string {
+  return `text:=${nameLiteral(name)}${index === undefined ? "" : `[${index}]`}`;
+}
+
 /** A selector cannot be interpreted; absence assertions must not treat it as zero matches. */
 export class InvalidSelectorError extends Error {
   readonly code = "INVALID_SELECTOR";

@@ -477,7 +477,7 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
     expect(driver.callsTo("batch")).toHaveLength(1);
     // The PRIMARY leads; the rival `role:button:Submit` was DROPPED (never sent to the batch).
     const sent = (driver.callsTo("batch")[0]!.args[0] as BatchStep[])[0]!.selector as string[];
-    expect(firstReplaySelector(driver)).toBe("[data-testid='save']");
+    expect(firstReplaySelector(driver)).toBe("ref:e2");
     expect(sent).not.toContain("role:button:Submit");
     // The rival is stamped as drift so it sinks and never leads a future replay.
     expect(r.portfolio?.drifted.map((d) => d.selector)).toContain("role:button:Submit");
@@ -522,7 +522,7 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
       match: { url_glob: "http://localhost:3100/admin-crud*", sig: "text:STALE|x;struct:/x|y" },
       strategies: [
         { kind: "testid", selector: "[data-row-id='u2'] [data-testid='row-check']", greens: 1 },
-        { kind: "testid", selector: '[data-testid="bulk-delete"]', greens: 0 },
+        { kind: "testid", selector: '[data-testid="bulk-delete"]', greens: 1 },
       ],
     };
     const iconStep: Step = {
@@ -573,7 +573,7 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
       selector: "role:button[2]",
       strategy: "role_name",
       match: { url_glob: "http://localhost:3100/icon-editor*", sig },
-      strategies: [{ kind: "role_name", selector: "role:button[2]", greens: 2 }],
+      strategies: [{ kind: "role_name", selector: "role:button[2]", greens: 2, ai_chosen: true }],
     };
     const iconStep: Step = { id: "click_italic", do: "ai_pick", target: "the italic icon" };
     const r = await resolveL0(iconStep, { driver, now: () => 0, lock: hookFor(recipe) });
@@ -581,10 +581,10 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
     expect(r.escalate).toBe(false);
     expect(r.durableSelector).toBe("role:button[2]");
     expect(driver.callsTo("batch")).toHaveLength(1);
-    expect(firstReplaySelector(driver)).toBe("role:button[2]");
+    expect(firstReplaySelector(driver)).toBe("ref:e3");
   });
 
-  test("non-regression: a GOOD unique-enabled warm hit replays with the ORIGINAL lead unchanged", async () => {
+  test("a legacy role selector replays the same named control with exact matching", async () => {
     // The winner uniquely resolves to an enabled element → the gate is a no-op (order preserved).
     const driver = validDriver();
     const recipe: CachedRecipe = {
@@ -596,6 +596,6 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
     const r = await resolveL0(step, { driver, now: () => 0, lock: hookFor(recipe) });
     expect(r.ok).toBe(true);
     expect(driver.callsTo("batch")).toHaveLength(1);
-    expect(firstReplaySelector(driver)).toBe("role:button:Create order");
+    expect(firstReplaySelector(driver)).toBe("ref:e2");
   });
 });

@@ -27,6 +27,11 @@
 // still speak the `CachedRecipe` shape (so no parallel code path survives).
 
 import type { InteractiveElement } from "../driver/index.ts";
+import {
+  exactRoleSelector,
+  exactTextSelector,
+  selectorName,
+} from "../driver/normalize-selector.ts";
 import { scoreEntry } from "../lock/portfolio.ts";
 import type { StrategyEntry } from "../lock/types.ts";
 import type { Strategy } from "../types.ts";
@@ -35,18 +40,16 @@ import type { CachedRecipe } from "./types.ts";
 
 /** A parsed durable selector: what element identity it asserts (for uniqueness + role/name check). */
 interface ParsedSelector {
-  /** role_name: `role:Role:Name` (or role-only `role:Role`). */
+  /** role_name: `role:Role:=Name` (or role-only `role:Role`). */
   role?: string;
   name?: string;
   /**
-   * POSITIONAL index (1-based, DOM order) from a `role:Role[N]` / `role:Role:Name[N]` selector
+   * POSITIONAL index (1-based, DOM order) from a `role:Role[N]` / `role:Role:=Name[N]` selector
    * (browser-pilot's positional special selector). When set, the selector resolves to the Nth
    * same-role (and same-name, when `name` is set) element in DOM order — DISCRIMINATING even for a
    * nameless icon `role:button` (Fix 2: an ai_pick over an icon toolbar persists `role:button[N]`).
    */
   index?: number;
-  /** testid: the `data-testid`/`data-test`/`data-qa` value from `[data-testid='…']`. */
-  testid?: string;
   /**
    * A single-attribute `[key='value']` identity — `aria-label`/`placeholder`/`name` (the `label`
    * strategy) OR any author-declared attribute hook such as `[data-cmd='c2']` (Fix 2 BONUS: a
@@ -54,7 +57,7 @@ interface ParsedSelector {
    * this discriminating selector). `key` is matched against `el.attributes[key]`.
    */
   attr?: { key: string; value: string };
-  /** scoped_text: `text:Name` (interactive-role-only). */
+  /** scoped_text: `text:=Name` (interactive-role-only). */
   text?: string;
   /** structural fingerprint: `fingerprint:role=…;name=…`. */
   fingerprint?: { role: string; name: string };
@@ -76,16 +79,8 @@ function extractTrailingIndex(body: string): { body: string; index?: number } {
 export function parseDurableSelector(selector: string): ParsedSelector | undefined {
   const s = selector.trim();
 
-  // testid → `[data-testid='value']` / `[data-test=…]` / `[data-qa=…]`. The value capture disallows
-  // `]` so a COMPOUND/descendant selector (`[data-row-id='u2'] [data-testid='row-check']`) does NOT
-  // match — it stays unparseable, so L0 treats it as a precise compound primary, never an identity.
-  const testid = /^\[\s*data-(?:testid|test|qa)\s*=\s*['"]?([^\]]*?)['"]?\s*\]$/i.exec(s);
-  if (testid?.[1]) return { testid: testid[1] };
-
-  // label → `[aria-label='value']` / `[placeholder='value']` / `[name='value']`
-  const attr = /^\[\s*(aria-label|placeholder|name)\s*=\s*['"]?([^\]]*?)['"]?\s*\]$/i.exec(s);
-  if (attr?.[1] && attr[2] !== undefined)
-    return { attr: { key: attr[1].toLowerCase(), value: attr[2] } };
+  const id = /^#([\w-]+)$/.exec(s);
+  if (id?.[1]) return { attr: { key: "id", value: id[1] } };
 
   // generic single-attribute hook → `[data-cmd='c2']` / `[data-foo='bar']` (Fix 2 BONUS). A LONE
   // `[key='value']` for an author-declared attribute; resolves to elements whose `attributes[key]`
@@ -95,10 +90,9 @@ export function parseDurableSelector(selector: string): ParsedSelector | undefin
   if (generic?.[1] && generic[2] !== undefined)
     return { attr: { key: generic[1].toLowerCase(), value: generic[2] } };
 
-  // scoped_text → `text:Name`
   if (/^text:/i.test(s)) {
-    const t = s.slice(s.indexOf(":") + 1);
-    return { text: t };
+    const { body, index } = extractTrailingIndex(s.slice(s.indexOf(":") + 1));
+    return { text: selectorName(body), ...(index !== undefined ? { index } : {}) };
   }
 
   // Structural fingerprint → `fingerprint:role=…;name=…`. Accept the legacy pipe form used by
@@ -111,7 +105,7 @@ export function parseDurableSelector(selector: string): ParsedSelector | undefin
     return { fingerprint: { role: legacyFp[1] ?? "", name: legacyFp[2] ?? "" } };
   }
 
-  // role_name → `role:Role:Name` (or role-only `role:Role`), each optionally with a trailing
+  // role_name → `role:Role:=Name` (or role-only `role:Role`), each optionally with a trailing
   // positional `[N]` (browser-pilot `role:button[2]`, `role:button:"Bold"[2]`).
   if (/^role:/i.test(s)) {
     const { body: rawRest, index } = extractTrailingIndex(s.slice(s.indexOf(":") + 1));
@@ -128,23 +122,26 @@ export function parseDurableSelector(selector: string): ParsedSelector | undefin
     const sep = rawRest.indexOf(":");
     const withIndex = index !== undefined ? { index } : {};
     if (sep < 0) return { role: rawRest, ...withIndex };
-    // Strip surrounding quotes on the name (browser-pilot's `role:button:"Bold"` form).
-    const rawName = rawRest.slice(sep + 1).trim();
-    const name = /^(['"]).*\1$/.test(rawName) ? rawName.slice(1, -1) : rawName;
-    return { role: rawRest.slice(0, sep), name, ...withIndex };
+    return {
+      role: rawRest.slice(0, sep),
+      name: selectorName(rawRest.slice(sep + 1)),
+      ...withIndex,
+    };
   }
 
   return undefined;
 }
 
+/** Convert an inferred or learned named selector to exact matching before dispatch. */
+export function exactNamedSelector(selector: string): string {
+  const parsed = parseDurableSelector(selector);
+  if (parsed?.role && parsed.name) return exactRoleSelector(parsed.role, parsed.name, parsed.index);
+  if (parsed?.text) return exactTextSelector(parsed.text, parsed.index);
+  return selector;
+}
+
 /** Does a snapshot element satisfy the identity a parsed selector asserts? */
 function elementMatches(el: InteractiveElement, p: ParsedSelector): boolean {
-  if (p.testid !== undefined) {
-    const attrs = el.attributes;
-    if (!attrs) return false;
-    const v = attrs["data-testid"] ?? attrs["data-test"] ?? attrs["data-qa"];
-    return v === p.testid;
-  }
   if (p.attr !== undefined) {
     const attrs = el.attributes;
     if (!attrs) return false;
@@ -192,17 +189,8 @@ function resolveSelector(
 ): InteractiveElement | undefined {
   const parsed = parseDurableSelector(selector);
   if (!parsed) return undefined; // not an identity-bearing selector — can't resolve on it
-  // Positional: the Nth same-role (+ same-name) element in snapshot/DOM order (1-based).
-  if (parsed.index !== undefined && parsed.role !== undefined) {
-    const role = parsed.role.toLowerCase();
-    const sameRole = elements.filter(
-      (el) =>
-        (el.role ?? "").toLowerCase() === role &&
-        (parsed.name === undefined || (el.name ?? "") === parsed.name),
-    );
-    return sameRole[parsed.index - 1];
-  }
   const matches = elements.filter((el) => elementMatches(el, parsed));
+  if (parsed.index !== undefined) return matches[parsed.index - 1];
   if (matches.length !== 1) return undefined; // absent or now-ambiguous
   const el = matches[0]!;
   const exp = expectedRoleName(parsed);
@@ -239,16 +227,9 @@ export function snapshotMatchCount(
 ): number | undefined {
   const parsed = parseDurableSelector(selector);
   if (!parsed) return undefined;
-  if (parsed.index !== undefined && parsed.role !== undefined) {
-    const role = parsed.role.toLowerCase();
-    const sameRole = elements.filter(
-      (el) =>
-        (el.role ?? "").toLowerCase() === role &&
-        (parsed.name === undefined || (el.name ?? "") === parsed.name),
-    );
-    return sameRole[parsed.index - 1] ? 1 : 0;
-  }
-  return elements.filter((el) => elementMatches(el, parsed)).length;
+  const count = elements.filter((el) => elementMatches(el, parsed)).length;
+  if (parsed.index === undefined) return count;
+  return parsed.index >= 1 && parsed.index <= count ? 1 : 0;
 }
 
 /** A single strategy's outcome in the race: what element (if any) it resolved to. */
@@ -303,15 +284,17 @@ export function racePortfolio(
   strategies: readonly StrategyEntry[],
   elements: readonly InteractiveElement[],
   now: number,
+  permits: (entry: StrategyEntry, element: InteractiveElement) => boolean = () => true,
 ): PortfolioRaceResult {
   const resolutions: StrategyResolution[] = [];
   let parseable = 0;
   for (const entry of strategies) {
+    if (entry.greens === 0) continue;
     const parsed = parseDurableSelector(entry.selector);
     if (!parsed) continue; // css / ref — not raceable; skip (not counted, not penalized)
     parseable++;
     const element = resolveSelector(entry.selector, elements);
-    resolutions.push(element ? { entry, element } : { entry });
+    resolutions.push(element && permits(entry, element) ? { entry, element } : { entry });
   }
 
   const resolved = resolutions.filter((r): r is Required<StrategyResolution> => !!r.element);
@@ -399,8 +382,7 @@ export interface RevalidateResult {
  * Revalidate a cached recipe against a fresh snapshot — a THIN ADAPTER over {@link racePortfolio}
  * so callers still speaking the `CachedRecipe` shape (head + ranked candidates) share the ONE race
  * algorithm rather than a parallel code path. The recipe's head + candidates are projected into an
- * ordered strategy portfolio (greens 0, so `scoreEntry` degenerates to the portfolio ORDER, which
- * preserves the original "head first, then ranked candidates" behavior), raced, and the winner
+ * ordered strategy portfolio (legacy candidates supplied by a hook have equal weight), raced, and the winner
  * mapped back to the head or the matching candidate.
  */
 export function revalidateCachedTarget(
@@ -409,11 +391,13 @@ export function revalidateCachedTarget(
   now = 0,
 ): RevalidateResult {
   const ordered: CachedRecipe[] = [cached, ...(cached.candidates ?? [])];
-  const portfolio: StrategyEntry[] = ordered.map((r) => ({
-    kind: r.strategy,
-    selector: r.selector,
-    greens: 0,
-  }));
+  const portfolio: StrategyEntry[] =
+    cached.strategies ??
+    ordered.map((r) => ({
+      kind: r.strategy,
+      selector: r.selector,
+      greens: 1,
+    }));
   const race = racePortfolio(portfolio, elements, now);
   if (!race.ok || !race.winner) {
     return {

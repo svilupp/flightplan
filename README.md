@@ -373,8 +373,9 @@ Mark action steps explicitly. The linter treats clicks, fills, selects, `emit`, 
 mutation-capable, even when a click only filters a table or changes tabs. `emit` (WebSocket command
 injection, see [docs/BROWSER_PILOT_INTEGRATION.md](docs/BROWSER_PILOT_INTEGRATION.md#emit--websocket-command-injection))
 is always `at_most_once` - the linter rejects any other value. Do not add `on_fail = { goto = "self" }`
-to a step that may have dispatched. Use `retry = { policy = "never" }` for dangerous steps and let an
-exact postcondition rescue an uncertain result.
+to a step that may have dispatched. Use `retry = { policy = "never" }` for dangerous steps and let
+deterministic postconditions confirm an uncertain write. Flightplan observes them once before
+input and can rescue the write only when at least one was false before input and all pass afterward.
 
 Backward failure jumps cannot cross an `at_most_once` step that completed or may have dispatched.
 
@@ -734,11 +735,16 @@ NAME, never the key value.
   error: no model call is ever attempted or charged, and the message is always the same
   not-available text, never a judge verdict.
 
-**L0 zero-call replay needs a UNIQUE healed selector.** After an L2 (JEV or LLM) heal, the next
-run replays at L0 with zero model calls ONLY when the learned selector durably resolves to one
-element. A page with several visually/semantically identical candidates (e.g. three unlabelled
-"Save" buttons distinguished only by surrounding context) re-resolves at L2 on EVERY run — there
-is no selector that is durable AND unique for that target, so warm replay never engages.
+**Lock replay needs a confirmed selector for the current target.** Flightplan records selectors
+that identify the acted-on element before input, then credits them after the step passes.
+The bound target must still match on replay. A changed binding is a cache miss even in frozen mode.
+Flightplan dispatches inferred targets through their verified ref and resolves a stale ref again.
+After entering a frame, use a selector authored for that frame. An older lock learned by AI may
+need to be relearned if the control's name differs from the target. Several identical controls
+need a unique authored selector or a fresh AI choice.
+
+Deterministic recovery waits for transient covers within `action_ms`. Add an explicit dismissal
+step when the page requires consent or another action to clear the cover.
 
 For deterministic execution, leave AI disabled (the default). Explicit zero budgets also stop
 remote calls before dispatch, including image preparation:
@@ -921,4 +927,4 @@ fail with `BP_NAMED_SESSION_UNAVAILABLE` without opening a replacement connectio
 Record a browser demo while a flow runs on a named session. The video command requires
 browser-pilot CLI 0.9.0 or newer. See [record a browser walkthrough](docs/BROWSER_PILOT_INTEGRATION.md#record-a-browser-walkthrough).
 
-Flightplan requires browser-pilot 0.8 or later within the 0.8 release series. See [session ownership, guards and host yield](docs/BROWSER_PILOT_INTEGRATION.md#shared-named-owner).
+Flightplan requires browser-pilot 0.11. See [session ownership, guards and host yield](docs/BROWSER_PILOT_INTEGRATION.md#shared-named-owner).

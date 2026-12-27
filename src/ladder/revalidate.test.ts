@@ -23,12 +23,28 @@ describe("parseDurableSelector", () => {
   test("role_name → role + name", () => {
     expect(parseDurableSelector("role:button:Save")).toEqual({ role: "button", name: "Save" });
   });
+  test("exact name markers and literal suffixes are understood by lock validation", () => {
+    expect(parseDurableSelector('role:button:="Save [2]"')).toEqual({
+      role: "button",
+      name: "Save [2]",
+    });
+    expect(parseDurableSelector('role:button:="Save"[2]')).toEqual({
+      role: "button",
+      name: "Save",
+      index: 2,
+    });
+    expect(parseDurableSelector('text:="Save [2]"')).toEqual({ text: "Save [2]" });
+    expect(parseDurableSelector('text:"Save"')).toEqual({ text: "Save" });
+  });
+
   test("role-only → role", () => {
     expect(parseDurableSelector("role:button")).toEqual({ role: "button" });
   });
-  test("testid → testid value", () => {
-    expect(parseDurableSelector("[data-testid='save']")).toEqual({ testid: "save" });
-    expect(parseDurableSelector("[data-qa=go]")).toEqual({ testid: "go" });
+  test("testid → exact attribute key and value", () => {
+    expect(parseDurableSelector("[data-testid='save']")).toEqual({
+      attr: { key: "data-testid", value: "save" },
+    });
+    expect(parseDurableSelector("[data-qa=go]")).toEqual({ attr: { key: "data-qa", value: "go" } });
   });
   test("label → aria-label / placeholder attr", () => {
     expect(parseDurableSelector("[aria-label='Close']")).toEqual({

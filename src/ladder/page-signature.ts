@@ -1,27 +1,6 @@
-// Flightplan — ladder page-signature capture (Phase 3 L0 validation + lock write-back).
-//
-// Computes the COMPOSITE page signature (`match.sig`) for the page a tier resolves against, from
-// the ONE snapshot the tier already took plus one driver call for the structural component:
-//
-//   - TEXT component   — a VOLATILE-TEXT-MASKED hash computed INSIDE flightplan straight from the
-//                        snapshot's accessibility tree (`lock/masked-text.ts`). It excludes
-//                        volatile subtrees (dynamic ARIA roles / `[aria-live]` / `[data-live]` /
-//                        `hidden` / `aria-hidden` / caller `ignore_regions`) so a live
-//                        counter/clock/feed no longer thrashes the signature (L0 cache-hit
-//                        quality, Layer 1 + 2). Historically this was browser-pilot's RAW
-//                        visible-text hash, which masked nothing.
-//   - STRUCT component — `driver.captureStateSignature({ mode: 'structure', maskSelectors })` →
-//                        browser-pilot's native `captureStructureSignature` (`"{urlPath}|{hash}"`,
-//                        a pure role-tree hash). Content-insensitive, structure-sensitive; the
-//                        `ignore_regions` are threaded in so a masked subtree is excluded from
-//                        BOTH components (Layer 2).
-//
-// The two are combined via `computeMatchSignature` into the value the lock stores in `match.sig`
-// and L0 validates. The masked-text hash is computed from the SAME pre-action snapshot the tier
-// resolved against (no extra snapshot round-trip — single-snapshot discipline).
-//
-// This is the `ladder → lock` dependency PLAN.md §2 sanctions ("ladder/ depends on … lock/").
-// lock/signature.ts + lock/masked-text.ts import only driver TYPES, so there is NO runtime cycle.
+// Compute the lock signature on the captured page before an action.
+// The text component masks volatile content. The structure component uses the driver's existing
+// signature implementation, sharing the snapshot when supported so its refs stay current.
 
 import type { Driver, PageSnapshot } from "../driver/index.ts";
 import { computeMaskedTextHash } from "../lock/masked-text.ts";
@@ -46,6 +25,7 @@ export async function capturePageSignature(
   const textSig = computeMaskedTextHash(snapshot, ignoreRegions ? { ignoreRegions } : {});
   const structSig = await driver.captureStateSignature({
     mode: "structure",
+    snapshot,
     ...(ignoreRegions && ignoreRegions.length > 0 ? { maskSelectors: [...ignoreRegions] } : {}),
   });
   return { sig: computeMatchSignature(textSig, structSig), url: snapshot.url };

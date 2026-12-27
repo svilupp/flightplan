@@ -18,7 +18,7 @@
 // Canonical references: PLAN.md §4 (Recipe/LockTarget, the never-ref invariant), §5 Phase 3
 // (recipe model, green_runs/last_seen), §7 (candidate ranking feeds lock candidates 1:1).
 
-import type { CachedRecipe, RankedCandidate, StepExecution } from "../ladder/index.ts";
+import type { CachedRecipe, StepExecution } from "../ladder/index.ts";
 import type { Strategy } from "../types.ts";
 import {
   activeNote,
@@ -122,17 +122,20 @@ export function lockTargetToRecipe(
   const winner = portfolioWinner(target);
   const head: { selector: string; strategy: Strategy } | undefined = winner
     ? { selector: winner.selector, strategy: winner.kind }
-    : target.pinned_choice
+    : target.pinned_choice &&
+        (target.strategies === undefined || target.strategies.length === 0) &&
+        target.pinned_choice.green_runs !== 0
       ? { selector: target.pinned_choice.selector, strategy: target.pinned_choice.strategy }
       : undefined;
   if (!head) return undefined;
 
-  const strategies = target.strategies ?? [];
+  const strategies = target.strategies?.filter((entry) => entry.greens > 0) ?? [];
   const candidates = portfolioToCandidates(strategies).map(
     (c): CachedRecipe => ({ selector: c.selector, strategy: c.strategy }),
   );
 
   const recipe: CachedRecipe = {
+    target: target.target,
     selector: head.selector,
     strategy: head.strategy,
     match: { url_glob: target.match.url_glob, sig: target.match.sig },
@@ -149,19 +152,18 @@ export function lockTargetToRecipe(
 // ---------------------------------------------------------------------------
 
 /**
- * Resolve the durable winning recipe from a `StepExecution`. Prefers `durableSelector` (the
- * re-derived stable selector the L1 resolver produced); the `strategy` comes from `execution.strategy`
- * when it is a concrete `Strategy`, otherwise it is inferred from the durable selector via the
- * provided `inferStrategy` (the driver's `selectorUsedToStrategy`, injected to avoid a driver
- * dependency in this pure module). Throws {@link NonDurableSelectorError} if no durable selector
- * exists or it is a ref.
+ * Prefer the reported durable selector only when the pre-input proof includes it. L0 and
+ * older lock callers can supply a previously validated selector without a separate proof list.
  */
 function winningRecipeFromExecution(
   execution: StepExecution,
   inferStrategy: (selector: string) => Strategy | null,
   context: string,
 ): { selector: string; strategy: Strategy } {
-  const durable = execution.durableSelector;
+  const proof = execution.confirmedStrategies;
+  const winner =
+    proof?.find(({ selector }) => selector === execution.durableSelector) ?? proof?.[0];
+  const durable = proof === undefined ? execution.durableSelector : winner?.selector;
   if (durable === undefined) {
     throw new NonDurableSelectorError(
       execution.selectorUsed ?? "",
@@ -170,14 +172,24 @@ function winningRecipeFromExecution(
   }
   const selector = assertDurableSelector(durable, context);
   // Prefer the learned strategy when it is concrete; null/undefined → infer from the selector.
-  const strategy: Strategy = execution.strategy ?? inferStrategy(selector) ?? "css";
+  const strategy: Strategy = winner?.kind ?? execution.strategy ?? inferStrategy(selector) ?? "css";
   return { selector, strategy };
 }
 
-/** Map a ladder {@link RankedCandidate} to a durable {@link LockCandidate}, dropping ref-only ones. */
-function rankedToLockCandidate(rc: RankedCandidate): LockCandidate | undefined {
-  if (isRefSelector(rc.selector) || rc.selector.trim().length === 0) return undefined;
-  return { strategy: rc.strategy, selector: rc.selector.trim() };
+/** All eligible lock strategies were verified on the element that received input. */
+function confirmedStrategies(
+  execution: StepExecution,
+  winner: { strategy: Strategy; selector: string },
+): Array<Pick<StrategyEntry, "kind" | "selector" | "ai_chosen">> {
+  const aiChosen = execution.tier === "L2" || execution.tier === "L3";
+  return [
+    { kind: winner.strategy, selector: winner.selector },
+    ...(execution.confirmedStrategies ?? []),
+  ].map(({ kind, selector }) => ({
+    kind,
+    selector: assertDurableSelector(selector, "confirmed strategy"),
+    ...(aiChosen ? { ai_chosen: true as const } : {}),
+  }));
 }
 
 /**
@@ -186,11 +198,8 @@ function rankedToLockCandidate(rc: RankedCandidate): LockCandidate | undefined {
  *
  *  - `step`/`target` — identity from the flow step (`step.id`, `step.target`).
  *  - `match`         — the `{ url_glob, sig }` gate the caller computed for THIS page.
- *  - `strategies`    — a fresh portfolio: the winning strategy (from `execution.durableSelector` —
- *                      NEVER a ref; `assertDurableSelector` guards it) at `greens:1, last_ok:now`,
- *                      then every observed candidate (ref-only dropped) as a further strategy at
- *                      `greens:0`. Ranked so the winner leads. When L0 raced a portfolio, the
- *                      `execution.portfolio.agreed` strategies are all credited a green too.
+ *  - `strategies`    — the winning selector and alternatives verified on its element before input.
+ *                      Each verified strategy starts with one green.
  *  - `last_seen`     — ISO timestamp from the INJECTED clock (deterministic in tests).
  *  - `memory`        — the advisory note block, set when `opts.note` is a non-empty string (already
  *                      REDACTED by the caller) with `note_updated` = now (DESIGN §4).
@@ -215,16 +224,11 @@ export function recipeFromExecution(
   const winner = winningRecipeFromExecution(execution, opts.inferStrategy, ctx);
   const nowIso = new Date(nowMs).toISOString();
 
-  const seedCandidates = (execution.candidates ?? [])
-    .map(rankedToLockCandidate)
-    .filter((c): c is LockCandidate => c !== undefined);
-
-  const seeded: StrategyEntry[] = [
-    { kind: winner.strategy, selector: winner.selector, greens: 1, last_ok: nowIso },
-    ...seedCandidates.map(
-      (c): StrategyEntry => ({ kind: c.strategy, selector: c.selector, greens: 0 }),
-    ),
-  ];
+  const seeded: StrategyEntry[] = confirmedStrategies(execution, winner).map((entry) => ({
+    ...entry,
+    greens: 1,
+    last_ok: nowIso,
+  }));
   const strategies = rankPortfolio(dedupeEntries(seeded), nowMs);
 
   const target: LockTarget = {
@@ -305,8 +309,7 @@ export interface MergeResult {
  *    verdicts ARE the outcome: agreeing strategies get `greens`+1/`last_ok`, disagreeing/stale
  *    ones get `last_drift`. The winning selector is credited and floats to the top.
  *  - Otherwise (an L1 re-resolve after a clean miss), the durable winner is credited a green
- *    (learned if new) and the freshly-observed candidates are seeded (greens:0) — the classic
- *    "learn the resolved selector" path, now expressed as a portfolio update.
+ *    along with the selectors verified on that element before input.
  *
  * `winnerChanged` reports whether the TOP strategy differs from the prior top — that (and only
  * that) is a heal/drift for the write policy, matching the v1 "winner drifted" semantics. Repeated
@@ -333,10 +336,12 @@ export function mergeWinningRecipe(
   const winner = winningRecipeFromExecution(execution, opts.inferStrategy, ctx);
 
   const priorWinner = portfolioWinner(existing);
-  const existingStrategies = existing.strategies ?? [];
+  const targetChanged = step.target !== undefined && step.target !== existing.target;
+  const existingStrategies = targetChanged ? [] : (existing.strategies ?? []);
+  const confirmed = confirmedStrategies(execution, winner);
 
   // Build the per-strategy outcome. Prefer the L0 race verdicts when present; else derive from the
-  // durable winner + freshly-observed candidates (the L1-rebuild-after-miss path).
+  // durable winner and confirmed alternatives (the L1-rebuild-after-miss path).
   //
   // On the L1-rebuild path we reached L1 BECAUSE L0 missed — the prior portfolio failed to carry
   // the step (its winner's sig gate failed or its selector no longer resolved). If L1 then resolved
@@ -357,20 +362,15 @@ export function mergeWinningRecipe(
         learned: [{ kind: winner.strategy, selector: winner.selector }],
       }
     : {
-        agreed: [{ kind: winner.strategy, selector: winner.selector }],
+        agreed: confirmed,
         drifted: l1DriftedPrior,
-        learned: [
-          { kind: winner.strategy, selector: winner.selector },
-          ...(execution.candidates ?? [])
-            .map(rankedToLockCandidate)
-            .filter((c): c is LockCandidate => c !== undefined)
-            .map((c) => ({ kind: c.strategy, selector: c.selector })),
-        ],
+        learned: confirmed,
       };
 
   const strategies = applyOutcome(existingStrategies, outcome, nowMs);
   const newWinner = strategies[0];
   const winnerChanged =
+    targetChanged ||
     !priorWinner ||
     !newWinner ||
     priorWinner.kind !== newWinner.kind ||

@@ -230,7 +230,7 @@ description = "vision targets split by a goto"
 [[steps]]
 id = "trash"
 do = "click"
-target = "trash icon"
+target = "Delete"
 tier_hint = "vision"
 
 [[steps]]
@@ -241,7 +241,7 @@ url = "http://localhost:3000/next"
 [[steps]]
 id = "edit"
 do = "click"
-target = "edit icon"
+target = "Edit"
 tier_hint = "vision"
 `;
 
@@ -249,7 +249,7 @@ tier_hint = "vision"
     const { flowPath, outDir } = await writeFlow(SPLIT_FLOW);
     const d = new MockDriver();
     d.setSnapshot(iconsSnapshot());
-    // Above the 0.4 L1 floor so each lone step resolves at L1 (no AI needed) — the point is that the
+    // Each target has an exact name and resolves at L1 (no AI needed) — the point is that the
     // two vision-hinted steps were NOT collapsed into one batch across the intervening navigation.
     d.onResolveAll((intent) => [
       makeRankedCandidate({
@@ -359,7 +359,7 @@ description = "single vision target"
 [[steps]]
 id = "trash"
 do = "click"
-target = "trash icon"
+target = "Delete"
 tier_hint = "vision"
 `;
 
@@ -367,7 +367,7 @@ tier_hint = "vision"
     const { flowPath, outDir } = await writeFlow(ONE_HINT_FLOW);
     const d = new MockDriver();
     d.setSnapshot(iconsSnapshot());
-    // Above the L1 floor so the lone step resolves deterministically — the point is only that no
+    // The lone step has an exact name and resolves deterministically — the point is only that no
     // batch call was made (run length 1 never enters the batch path).
     d.onResolveAll(() => [
       makeRankedCandidate({ ref: "e1", role: "button", name: "Delete", score: 0.9 }),

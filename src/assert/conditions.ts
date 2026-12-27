@@ -50,7 +50,12 @@
 // match is: a `*`-glob if the pattern contains `*`, else a case-sensitive SUBSTRING match
 // (so `/checkout` matches `https://x/checkout?ok=1`). VALUE match is EXACT string equality.
 
-import { InvalidSelectorError } from "../driver/normalize-selector.ts";
+import {
+  exactTextSelector,
+  InvalidSelectorError,
+  selectorName,
+} from "../driver/normalize-selector.ts";
+import { isSnapshotConflict } from "../driver/snapshot-retry.ts";
 import type {
   InteractiveElement,
   PageSnapshot,
@@ -69,6 +74,7 @@ import type { AssertionResult, ConditionOpts } from "./types.ts";
 /** What a single evaluation attempt yields: pass/fail + a per-attempt message. */
 interface Probe {
   pass: boolean;
+  outcome?: "unknown";
   /** Observed-state message, recomputed each poll; surfaced on timeout. */
   message: string;
 }
@@ -85,7 +91,8 @@ type SnapshotSource = () => Promise<PageSnapshot>;
 function makeSnapshotSource(driver: ConditionOpts["driver"]): SnapshotSource {
   let cached: Promise<PageSnapshot> | undefined;
   return () => {
-    cached ??= driver.snapshot();
+    // Each poll owns one observation, including when the caller uses a zero timeout.
+    cached ??= driver.snapshot({ scope: "current", retryTimeoutMs: 0 });
     return cached;
   };
 }
@@ -112,17 +119,27 @@ async function poll(
   const deadline = start + timeoutMs;
   let probeExpired = false;
 
+  const observe = async (): Promise<Probe> => {
+    try {
+      return await probe(opts.snapshot ?? makeSnapshotSource(driver));
+    } catch (error) {
+      if (!isSnapshotConflict(error)) throw error;
+      return { pass: false, outcome: "unknown", message: "page changed during observation" };
+    }
+  };
+
   const check = async (): Promise<Probe> => {
     // A zero timeout is a single observation, used by inspection without polling.
-    if (timeoutMs === 0) return probe(makeSnapshotSource(driver));
+    if (timeoutMs === 0) return observe();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired: Probe = {
       pass: false,
+      outcome: "unknown",
       message: `assertion probe exceeded ${timeoutMs}ms deadline`,
     };
     try {
       const result = await Promise.race([
-        Promise.resolve().then(() => probe(makeSnapshotSource(driver))),
+        observe(),
         new Promise<Probe>((resolve) => {
           timer = setTimeout(
             () => {
@@ -166,6 +183,7 @@ async function poll(
     return {
       type,
       pass,
+      ...(last.outcome ? { outcome: last.outcome } : {}),
       message: pass ? last.message : `${last.message} (timed out after ${timeoutMs}ms)`,
       durationMs: clock.now() - start,
       when: "after", // overwritten by the engine with the resolved phase
@@ -216,19 +234,17 @@ function parseTarget(target: string): ParsedTarget {
     const sep = body.indexOf(":");
     const role = (sep === -1 ? body : body.slice(0, sep)).trim().toLowerCase();
     if (!role || /[[\]]/.test(role)) throw new InvalidSelectorError("Malformed role selector.");
-    const name = (
-      bracket
-        ? (bracket[2] ?? bracket[3] ?? bracket[4])
-        : sep === -1
-          ? undefined
-          : body.slice(sep + 1)
-    )
-      ?.trim()
-      .replace(/^(['"])([\s\S]*)\1$/, "$2");
+    const name = bracket
+      ? (bracket[2] ?? bracket[3] ?? bracket[4])?.trim()
+      : sep === -1
+        ? undefined
+        : selectorName(body.slice(sep + 1));
     return { kind: "role", role, ...(name !== undefined ? { name } : {}), raw: target };
   }
-  if (target.startsWith("text:"))
-    return { kind: "text", name: target.slice("text:".length), raw: target };
+  if (target.startsWith("text:")) {
+    if (/\[\d+\]$/.test(target)) return { kind: "synthetic", raw: target };
+    return { kind: "text", name: selectorName(target.slice("text:".length)), raw: target };
+  }
   // Explicit `css:` escape hatch for bare CSS (e.g. `css:tr`, `css:div.card`) — mirror
   // `flow/normalize-target.ts`: STRIP the prefix and treat it as synthetic so it resolves via
   // `driver.elementState` (real DOM) rather than being name-matched against the AX snapshot.
@@ -388,9 +404,13 @@ async function resolveTargetState(
       .join(" ");
   }
   // `value` mirrors the current `value` evaluator: the first matching element's value (or null).
-  const first = els[0];
-  const attrs = first?.attributes;
-  const selected = attrs?.["aria-selected"] === "true";
+  const element = els[0];
+  const node = opts.driver.currentFrame() !== null ? nodes[0] : undefined;
+  const first = element ?? node;
+  const attr = element?.attributes?.["aria-selected"];
+  const axSelected = node?.properties?.selected;
+  const selected =
+    attr !== undefined ? attr === "true" : typeof axSelected === "boolean" ? axSelected : undefined;
   return {
     present,
     visible: present,
@@ -399,7 +419,7 @@ async function resolveTargetState(
     value: first?.value ?? null,
     ...(first?.checked !== undefined ? { checked: first.checked } : {}),
     ...(first?.disabled !== undefined ? { disabled: first.disabled } : {}),
-    ...(first && attrs?.["aria-selected"] !== undefined ? { selected } : {}),
+    ...(selected !== undefined ? { selected } : {}),
   };
 }
 
@@ -628,14 +648,18 @@ export function pageState(
     } catch {
       observed = undefined;
     }
-    const pass =
+    const value =
       expected === "dialog"
-        ? observed?.dialogOpen === true
+        ? observed?.dialogOpen
         : expected === "menu"
-          ? observed?.menuOpen === true
-          : (observed?.popupCount ?? 0) > 0;
+          ? observed?.menuOpen
+          : observed?.popupCount === undefined
+            ? undefined
+            : observed.popupCount > 0;
+    const pass = value === true;
     return {
       pass,
+      ...(value === undefined ? { outcome: "unknown" as const } : {}),
       message: pass ? `page state ${expected} holds` : `page state ${expected} was not observed`,
     };
   });
@@ -676,6 +700,7 @@ export function transition(
     const ok = beforeValue !== undefined && currentValue !== beforeValue;
     return {
       pass: ok,
+      ...(beforeValue === undefined ? { outcome: "unknown" as const } : {}),
       message: ok
         ? `${kind} observed (${String(beforeValue)} → ${String(currentValue)})`
         : `${kind} not observed (before=${String(beforeValue)}, current=${String(currentValue)})`,
@@ -840,7 +865,8 @@ export function evaluateDeterministic(
       // `text` is passed through as an extra substring check (fixes the silent-ignore bug where
       // supplying both dropped the text check entirely).
       const target =
-        assertion.selector ?? (assertion.text !== undefined ? `text:${assertion.text}` : undefined);
+        assertion.selector ??
+        (assertion.text !== undefined ? exactTextSelector(assertion.text) : undefined);
       if (target === undefined) {
         throw new Error("`visible` assertion requires a `selector` or `text`");
       }
@@ -849,7 +875,8 @@ export function evaluateDeterministic(
     }
     case "hidden": {
       const target =
-        assertion.selector ?? (assertion.text !== undefined ? `text:${assertion.text}` : undefined);
+        assertion.selector ??
+        (assertion.text !== undefined ? exactTextSelector(assertion.text) : undefined);
       if (target === undefined) {
         throw new Error("`hidden` assertion requires a `selector` or `text`");
       }

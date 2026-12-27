@@ -27,7 +27,6 @@ import {
   getBuildProvenance,
   normalizeProviderSelector,
   type Page,
-  type PageSnapshot,
   restoreCookieState,
   type Step,
   TargetNotFoundError,
@@ -46,9 +45,12 @@ import {
   resolveAuthPlan,
 } from "./connect-resolution.ts";
 import { normalizeBatchResult } from "./dispatch-metadata.ts";
+import { FrameContext, FrameContextError } from "./frame-context.ts";
 import { KeyboardPreflightError } from "./keyboard.ts";
 import { clickStep, NavigationFailure, pressStep, submitOptions } from "./navigation.ts";
 import { InvalidSelectorError, normalizeSelectorArg } from "./normalize-selector.ts";
+import { retrySnapshotConflict } from "./snapshot-retry.ts";
+import { captureTargetContainers } from "./target-containers.ts";
 import type {
   ActionOpts,
   BatchOptions,
@@ -66,6 +68,7 @@ import type {
   NewPageExpectation,
   NewPageResult,
   PageHandle,
+  PageSnapshot,
   PageStateObservation,
   RankedCandidate,
   RecordOpts,
@@ -257,10 +260,10 @@ function acquireWithinContext(
   });
 }
 
-/**
- * The real driver. Construct with optional dialog policy, then `connect(cfg)` → `page()` →
- * page ops → `teardown()`.
- */
+/** Socket selection failed before the driver attempted to send a frame. */
+export class EmitPreflightError extends Error {}
+
+/** Connect to a page and own its cleanup through `teardown()`. */
 export class BrowserPilotDriver implements Driver {
   private readonly jevEvidenceChecks = new WeakMap<JevVisualEvidence, () => Promise<boolean>>();
 
@@ -297,13 +300,8 @@ export class BrowserPilotDriver implements Driver {
   private connection: Connection | undefined;
   /** Active opt-in recording (set by `startRecording`, cleared by `stopRecording`). */
   private recording: RecordOpts | undefined;
-  /**
-   * The selector last passed to {@link switchToFrame} while we remain switched into a frame, or
-   * `undefined` on the top document. Used to faithfully RE-ENTER the frame after a `snapshot()`
-   * (browser-pilot's top-document snapshot invalidates the frame root). Cleared by
-   * {@link switchToMain}, {@link goto} (navigation resets frame state) and {@link teardown}.
-   */
-  private frameSelector: string | string[] | undefined;
+  private readonly frameContexts = new WeakMap<Page, FrameContext>();
+  private pageOperations: Promise<void> = Promise.resolve();
   /**
    * The extra HTTP headers most recently applied by {@link applyAuth}, if any. Headers are
    * per-CDP-session (unlike cookies, which are browser-wide), so a new page/popup target
@@ -854,10 +852,11 @@ export class BrowserPilotDriver implements Driver {
         }
       }
     } finally {
+      if (this.activePage) this.frameContexts.delete(this.activePage);
       this.browser = undefined;
       this.activePage = undefined;
       this.connection = undefined;
-      this.frameSelector = undefined;
+      this.pageOperations = Promise.resolve();
       this.lastAuthHeaders = undefined;
     }
   }
@@ -867,7 +866,10 @@ export class BrowserPilotDriver implements Driver {
   // -------------------------------------------------------------------------
 
   async goto(url: string, opts?: GotoOpts): Promise<void> {
-    const page = this.requirePage();
+    return this.withPage((page) => this.navigate(page, url, opts));
+  }
+
+  private async navigate(page: Page, url: string, opts?: GotoOpts): Promise<void> {
     // browser-pilot's `goto` accepts only ActionOptions (timeout/optional); it awaits the load
     // event internally. Always pass the driver's navigation ceiling so the raw CDP
     // Page.navigate command is bounded by `[timeouts].nav_ms` even when the runner calls
@@ -897,7 +899,7 @@ export class BrowserPilotDriver implements Driver {
     // A top-level navigation resets any frame context (browser-pilot resets its own frame state on
     // navigation); drop our re-entry selector so a later snapshot never tries to re-enter a frame
     // that no longer exists (PLAN frame-scoping: goto returns to the top document).
-    this.frameSelector = undefined;
+    this.frameContexts.get(page)?.reset();
   }
 
   async extract(spec: import("./extract.ts").ExtractionSpec): Promise<unknown> {
@@ -940,37 +942,31 @@ export class BrowserPilotDriver implements Driver {
   }
 
   async currentUrl(): Promise<string> {
-    return this.requirePage().url();
+    return this.inSelectedFrame((page, frame) =>
+      frame.id ? frame.read(() => page.evaluate<string>("location.href")) : page.url(),
+    );
   }
 
   // -------------------------------------------------------------------------
   // frame switching (same-origin iframe / OOPIF context)
   // -------------------------------------------------------------------------
 
-  /**
-   * Enter the `<iframe>` identified by `selector`, delegating to browser-pilot's
-   * `Page.switchToFrame`. Passed `{ optional: true }` so a missing/unattachable frame returns
-   * `false` (a clean step failure) instead of throwing (which would surface as an infra `error`
-   * verdict). Records the selector for the snapshot re-entry dance only on success.
-   */
+  /** Enter the iframe in the current document and retain its identity for later operations. */
   async switchToFrame(selector: string | string[]): Promise<boolean> {
-    const page = this.requirePage();
-    selector = normalizeSelectorArg(selector);
-    const entered = await page.switchToFrame(selector, { optional: true });
-    this.frameSelector = entered ? selector : undefined;
-    return entered;
+    return this.withPage((_page, frame) => frame.enter(normalizeSelectorArg(selector)));
   }
 
   /** Return to the top document (browser-pilot's `Page.switchToMain`). */
   async switchToMain(): Promise<void> {
-    const page = this.requirePage();
-    await page.switchToMain();
-    this.frameSelector = undefined;
+    return this.withPage((_page, frame) => frame.leave());
   }
 
-  /** The active frame selector, or `null` on the top document (browser-pilot's `getCurrentFrame`). */
+  /** The flow's selected frame, including during a temporary main-document read. */
   currentFrame(): string | null {
-    return this.activePage ? this.activePage.getCurrentFrame() : null;
+    const page = this.activePage;
+    return page
+      ? (this.frameContexts.get(page)?.selector ?? page.getCurrentFrame?.() ?? null)
+      : null;
   }
 
   // -------------------------------------------------------------------------
@@ -978,7 +974,6 @@ export class BrowserPilotDriver implements Driver {
   // -------------------------------------------------------------------------
 
   async snapshot(opts?: SnapshotOpts): Promise<PageSnapshot> {
-    const page = this.requirePage();
     // Phase 7 Change 3a: `attributes` is now a REAL browser-pilot 0.1.0 `SnapshotOptions` field.
     // When set, bp enriches each `interactiveElements[]` with real DOM `attributes`
     // (data-testid/id/class/name/type/…). We forward only the options the caller asked for, so
@@ -993,41 +988,53 @@ export class BrowserPilotDriver implements Driver {
       const names = dedupeAttributeNames(this.resolveAttributes, opts?.attributeNames);
       if (names.length > 0) bpOpts.attributeNames = names;
     }
-    const takeSnapshot = (): Promise<PageSnapshot> =>
-      Object.keys(bpOpts).length > 0 ? page.snapshot(bpOpts) : page.snapshot();
-
-    // FRAME-SAFE SNAPSHOT. browser-pilot's `snapshot()` reads the TOP-document accessibility tree
-    // and, as a side effect, invalidates the active frame root — leaving the NEXT in-frame action
-    // to silently mis-resolve against the parent document (verified against browser-pilot 0.1.0:
-    // switch → snapshot → in-frame click FAILS; switch → click succeeds). When switched into a
-    // frame we therefore bracket the (inherently top-document) snapshot with switchToMain / re-enter
-    // so the frame root is re-established afterwards and later in-frame ops keep resolving inside it.
-    // Gated on the AUTHORITATIVE `getCurrentFrame()` so a navigation that reset the frame is a no-op.
-    const activeFrame = page.getCurrentFrame();
-    if (activeFrame !== null) {
-      const reenter = this.frameSelector ?? activeFrame;
-      await page.switchToMain();
-      const snap = await takeSnapshot();
-      await page.switchToFrame(reenter, { optional: true });
-      return snap;
-    }
-    return takeSnapshot();
+    return this.withPage((page, frame) => {
+      const scope = opts?.scope ?? (opts?.attributes ? "main" : "current");
+      if (scope === "current" && frame.selector !== null) {
+        return retrySnapshotConflict(
+          async () => {
+            await frame.ensureSelected();
+            this.admitPageOperation(page);
+            return frame.snapshot(opts?.roles);
+          },
+          this.hostOptions.acquisitionContext,
+          opts?.retryTimeoutMs,
+        );
+      }
+      return frame.inMain(() =>
+        retrySnapshotConflict(
+          async () => {
+            const snapshot = await (Object.keys(bpOpts).length > 0
+              ? page.snapshot(bpOpts)
+              : page.snapshot());
+            if (opts?.targetContainers) await captureTargetContainers(page, snapshot);
+            return snapshot;
+          },
+          this.hostOptions.acquisitionContext,
+          opts?.retryTimeoutMs,
+        ),
+      );
+    });
   }
 
   async resolveAll(intent: string, opts?: ResolveAllOpts): Promise<RankedCandidate[]> {
     // Phase 7 Change 3: delegate to browser-pilot 0.1.0's native `page.resolveAll`. Options map
     // 1:1 to bp's (our `strategies` is the shared `Strategy` union = bp's `CandidateStrategy`;
     // our `snapshot` is the re-exported bp `PageSnapshot`), so we pass them straight through.
-    const page = this.requirePage();
     // Merge author-declared `[resolve] attributes` into `testIdAttributes` so the native ranker
     // turns a unique hook value (`data-cmd="c2"`) into a high-confidence deterministic candidate,
     // again without any caller threading it (Fix 2 BONUS).
     const mergedNames = dedupeAttributeNames(this.resolveAttributes, opts?.testIdAttributes);
     const effectiveOpts =
       mergedNames.length > 0 ? { ...opts, testIdAttributes: mergedNames } : opts;
-    const ranked = effectiveOpts
-      ? await page.resolveAll(intent, effectiveOpts)
-      : await page.resolveAll(intent);
+    const ranked = await this.withPage((page, frame) =>
+      frame.inMain(() =>
+        retrySnapshotConflict(
+          () => (effectiveOpts ? page.resolveAll(intent, effectiveOpts) : page.resolveAll(intent)),
+          this.hostOptions.acquisitionContext,
+        ),
+      ),
+    );
     // Map bp's `RankedCandidate` into the driver boundary shape field-for-field so the boundary
     // never leaks bp's type identity (the `_RankedCandidateMatchesBp` guard keeps this total).
     return ranked.map((c) => ({
@@ -1047,7 +1054,12 @@ export class BrowserPilotDriver implements Driver {
    * assertion engine reads it to resolve synthetic/CSS selectors the AX snapshot can't surface.
    */
   async elementState(selector: string): Promise<ElementState> {
-    const page = this.requirePage();
+    return this.inSelectedFrame((page, frame) =>
+      frame.read(() => this.readElementState(page, selector)),
+    );
+  }
+
+  private async readElementState(page: Page, selector: string): Promise<ElementState> {
     const normalized = normalizeSelectorArg(selector);
     // BP 0.8 treats CSS syntax errors as no matches. Validate syntax before an absence check.
     const scoped =
@@ -1072,15 +1084,22 @@ export class BrowserPilotDriver implements Driver {
    * that predates the method degrades to `'none'` (defensive) so the guard never throws.
    */
   async locateSelectorFrame(selector: string): Promise<"main" | "iframe" | "none"> {
-    const page = this.requirePage() as Page & {
-      locateSelectorFrame?(sel: string): Promise<"main" | "iframe" | "none">;
-    };
-    if (typeof page.locateSelectorFrame !== "function") return "none";
-    return page.locateSelectorFrame(normalizeSelectorArg(selector));
+    return this.inSelectedFrame(async (page) => {
+      if (typeof page.locateSelectorFrame !== "function") return "none";
+      return page.locateSelectorFrame(normalizeSelectorArg(selector));
+    });
   }
 
   async batch(steps: Step[], opts?: BatchOptions): Promise<BatchResult> {
-    const page = this.requirePage();
+    try {
+      return await this.inSelectedFrame((page) => this.batchOnPage(page, steps, opts));
+    } catch (error) {
+      if (error instanceof FrameContextError) return failedBatchBeforeInput(steps, error);
+      throw error;
+    }
+  }
+
+  private async batchOnPage(page: Page, steps: Step[], opts?: BatchOptions): Promise<BatchResult> {
     if (
       this.connection?.kind === "attach" &&
       steps.some((step) => step.action === "press" || step.action === "shortcut")
@@ -1095,20 +1114,7 @@ export class BrowserPilotDriver implements Driver {
         await this.prepareKeyboard(page);
       } catch (error) {
         if (!(error instanceof KeyboardPreflightError)) throw error;
-        return {
-          success: false,
-          totalDurationMs: 0,
-          steps: steps.map((step, index) => ({
-            index,
-            action: step.action,
-            success: false,
-            durationMs: 0,
-            error: error.message,
-            dispatchState: "not_dispatched",
-            retrySafe: true,
-            attempts: 0,
-          })),
-        };
+        return failedBatchBeforeInput(steps, error);
       }
     }
     // DRIVER DEFAULT: any navigating step (click/submit/press) that did not set
@@ -1138,6 +1144,33 @@ export class BrowserPilotDriver implements Driver {
     }
     const result = await page.batch(settled, effective);
     const normalized = normalizeBatchResult(result);
+    // BP 0.8 can exhaust the CDP action deadline before returning the last actionability
+    // check. Recover the cover for diagnostics with a read, after input has been refused.
+    const rejected = normalized.steps[0];
+    if (
+      settled.length === 1 &&
+      rejected?.dispatchState === "not_dispatched" &&
+      rejected.error === "Action deadline exceeded before dispatch" &&
+      page.getCurrentFrame() === null
+    ) {
+      const value = settled[0]?.selector;
+      const selector = typeof value === "string" ? value : value?.[0];
+      if (selector) {
+        const diagnostic = await page.diagnose(selector).catch(() => undefined);
+        const cover =
+          diagnostic && "interactivity" in diagnostic
+            ? diagnostic.interactivity.coveringElement
+            : undefined;
+        if (cover) {
+          rejected.failureReason = "covered";
+          rejected.coveringElement = {
+            tag: cover.tagName,
+            ...(cover.id ? { id: cover.id } : {}),
+            ...(cover.className ? { className: cover.className } : {}),
+          };
+        }
+      }
+    }
     if (this.dialogFailure) {
       const failure = this.dialogFailure;
       this.dialogFailure = undefined;
@@ -1163,14 +1196,15 @@ export class BrowserPilotDriver implements Driver {
     // single-action `page.click` has no such option (its ActionOptions lacks the field). The
     // batch-level `timeout` bounds the actionability wait to the action ceiling (5000, not bp's
     // ~30s); `clickStep` still sets a per-step `Step.timeout` from `opts.timeout`, which wins.
-    const page = this.requirePage();
-    sel = normalizeSelectorArg(sel);
-    const result = await page.batch([clickStep(sel, opts)], { timeout: this.actionTimeoutMs });
-    return firstStepSucceeded(result);
+    return this.inSelectedFrame(async (page) => {
+      const result = await page.batch([clickStep(normalizeSelectorArg(sel), opts)], {
+        timeout: this.actionTimeoutMs,
+      });
+      return firstStepSucceeded(result);
+    });
   }
 
   async fill(sel: string | string[], value: string, opts?: FillOpts): Promise<boolean> {
-    const page = this.requirePage();
     const fillOpts: {
       timeout?: number;
       optional?: boolean;
@@ -1182,18 +1216,17 @@ export class BrowserPilotDriver implements Driver {
     if (opts?.optional !== undefined) fillOpts.optional = opts.optional;
     if (opts?.blur !== undefined) fillOpts.blur = opts.blur;
     if (opts?.verify !== undefined) fillOpts.verify = opts.verify;
-    return page.fill(normalizeSelectorArg(sel), value, fillOpts);
+    return this.inSelectedFrame((page) => page.fill(normalizeSelectorArg(sel), value, fillOpts));
   }
 
   async type(sel: string | string[], text: string, opts?: TypeOpts): Promise<boolean> {
-    const page = this.requirePage();
     const typeOpts: { timeout?: number; optional?: boolean; blur?: boolean; delay?: number } = {
       timeout: opts?.timeout ?? this.actionTimeoutMs,
     };
     if (opts?.optional !== undefined) typeOpts.optional = opts.optional;
     if (opts?.blur !== undefined) typeOpts.blur = opts.blur;
     if (opts?.delay !== undefined) typeOpts.delay = opts.delay;
-    return page.type(normalizeSelectorArg(sel), text, typeOpts);
+    return this.inSelectedFrame((page) => page.type(normalizeSelectorArg(sel), text, typeOpts));
   }
 
   async select(
@@ -1201,19 +1234,22 @@ export class BrowserPilotDriver implements Driver {
     value: string | string[],
     opts?: ActionOpts,
   ): Promise<boolean> {
-    const page = this.requirePage();
     const actionOpts = passThroughActionOpts(opts, this.actionTimeoutMs);
-    return page.select(normalizeSelectorArg(sel), value, actionOpts);
+    return this.inSelectedFrame((page) =>
+      page.select(normalizeSelectorArg(sel), value, actionOpts),
+    );
   }
 
   async check(sel: string | string[], opts?: ActionOpts): Promise<boolean> {
-    const page = this.requirePage();
-    return page.check(normalizeSelectorArg(sel), passThroughActionOpts(opts, this.actionTimeoutMs));
+    return this.inSelectedFrame((page) =>
+      page.check(normalizeSelectorArg(sel), passThroughActionOpts(opts, this.actionTimeoutMs)),
+    );
   }
 
   async hover(sel: string | string[], opts?: ActionOpts): Promise<boolean> {
-    const page = this.requirePage();
-    return page.hover(normalizeSelectorArg(sel), passThroughActionOpts(opts, this.actionTimeoutMs));
+    return this.inSelectedFrame((page) =>
+      page.hover(normalizeSelectorArg(sel), passThroughActionOpts(opts, this.actionTimeoutMs)),
+    );
   }
 
   private async prepareKeyboard(page: Page): Promise<void> {
@@ -1245,27 +1281,26 @@ export class BrowserPilotDriver implements Driver {
     // Route through batch so navigation settles (Enter often submits). `page.press` returns
     // void and never settles navigation; the one-step batch gives us both a boolean and the
     // forced `waitForNavigation`. Modifiers (if any) are applied via the direct press first.
-    const page = this.requirePage();
-    await this.prepareKeyboard(page);
-    if (opts?.modifiers && opts.modifiers.length > 0) {
-      await page.press(key, { modifiers: opts.modifiers });
-      // best-effort settle after a modified keypress, bounded by the nav ceiling (not bp's ~30s)
-      await page.waitForNavigation({ optional: true, timeout: this.navTimeoutMs });
-      return true;
-    }
-    const result = await page.batch([pressStep(key, true)], { timeout: this.actionTimeoutMs });
-    return firstStepSucceeded(result);
+    return this.inSelectedFrame(async (page) => {
+      await this.prepareKeyboard(page);
+      if (opts?.modifiers && opts.modifiers.length > 0) {
+        await page.press(key, { modifiers: opts.modifiers });
+        await page.waitForNavigation({ optional: true, timeout: this.navTimeoutMs });
+        return true;
+      }
+      const result = await page.batch([pressStep(key, true)], { timeout: this.actionTimeoutMs });
+      return firstStepSucceeded(result);
+    });
   }
 
   async submit(sel?: string | string[], opts?: SubmitOpts): Promise<boolean> {
-    const page = this.requirePage();
     const sopts = submitOptions(opts);
     // Bound submit's actionability wait to the action ceiling (5000) when the caller set none.
     if (sopts.timeout === undefined) sopts.timeout = this.actionTimeoutMs;
     // browser-pilot's submit signature requires a selector; when none is given, submit the
     // ambient form via the empty-string selector (browser-pilot resolves the active form).
     const selector = sel === undefined ? "" : normalizeSelectorArg(sel);
-    return page.submit(selector, sopts);
+    return this.inSelectedFrame((page) => page.submit(selector, sopts));
   }
 
   // --- emit (WebSocket command injection) ---
@@ -1273,22 +1308,31 @@ export class BrowserPilotDriver implements Driver {
   /**
    * Delegate to browser-pilot's `page.emitMessage` (>=0.2.0). Feature-detected: a `Page` from an
    * older browser-pilot lacks `emitMessage`, and this throws a clear upgrade error rather than
-   * silently misbehaving — the pin's `TODO` marks where this stops being purely defensive. Any bp
-   * throw (ambiguous-socket `EmitTargetError`, an `awaitReply` timeout) propagates as-is; the
-   * runner's `emit` case catches it and maps it to a normal step failure, not an infra error.
+   * silently misbehaving. Only a socket-selection error proves that the send never started.
    */
   async emitCommand(opts: EmitCommandOptions): Promise<EmitCommandResult> {
-    const page = this.requirePage() as Page & {
-      emitMessage?(payload: string, options?: BpEmitWsOptions): Promise<EmitCommandResult>;
-    };
-    if (typeof page.emitMessage !== "function") {
-      throw new Error(
-        "emit step requires browser-pilot >=0.2.0 (page.emitMessage is not available on the " +
-          "connected browser-pilot Page) — upgrade the pinned browser-pilot dependency.",
-      );
-    }
-    const { channel: _channel, payload, ...wsOpts } = opts;
-    return page.emitMessage(payload, wsOpts);
+    return this.inSelectedFrame(
+      async (
+        page: Page & {
+          emitMessage?(payload: string, options?: BpEmitWsOptions): Promise<EmitCommandResult>;
+        },
+      ) => {
+        if (typeof page.emitMessage !== "function") {
+          throw new EmitPreflightError(
+            "emit step requires browser-pilot >=0.2.0 (page.emitMessage is not available on the " +
+              "connected browser-pilot Page) — upgrade the pinned browser-pilot dependency.",
+          );
+        }
+        const { channel: _channel, payload, ...wsOpts } = opts;
+        try {
+          return await page.emitMessage(payload, wsOpts);
+        } catch (error) {
+          if (error instanceof Error && error.name === "EmitTargetError")
+            throw new EmitPreflightError(error.message, { cause: error });
+          throw error;
+        }
+      },
+    );
   }
 
   // --- WebMCP tool invocation ---
@@ -1301,7 +1345,10 @@ export class BrowserPilotDriver implements Driver {
    * the tool and WebMCP exposes no dispatch receipt.
    */
   async webmcpCall(opts: WebMcpCallOptions): Promise<WebMcpCallResult> {
-    const page = this.requirePage();
+    return this.inSelectedFrame((page) => this.callPageTool(page, opts));
+  }
+
+  private async callPageTool(page: Page, opts: WebMcpCallOptions): Promise<WebMcpCallResult> {
     const fromOrigins = [
       ...new Set([...(opts.fromOrigins ?? []), ...(opts.origin ? [opts.origin] : [])]),
     ];
@@ -1414,46 +1461,45 @@ export class BrowserPilotDriver implements Driver {
    * that cannot yet resolve a SELECTOR inside a real cross-origin child session — then restore
    * whatever frame context was active before the call (this is a one-shot escape hatch, not a
    * stateful switch like {@link switchToFrame}). `args` is JSON-serialized and spliced into an
-   * async-function-call wrapper around `script` rather than string-interpolated into it. Never
-   * throws: an unresolvable frame or a thrown evaluation exception both become `{ ok: false, error }`.
+   * async-function-call wrapper around `script`. A missing frame or a script exception returns
+   * `{ ok: false, error }`. A failed restore also preserves the script's dispatch state.
    */
   async evalInFrame(opts: EvalOptions): Promise<EvalResult> {
-    const page = this.requirePage() as Page & {
-      evaluate<T = unknown>(expression: string): Promise<T>;
-    };
-    const previousFrame = this.frameSelector;
-    if (opts.frame !== undefined) {
-      const entered = await page.switchToFrame(opts.frame, { optional: true });
-      if (!entered) {
-        return {
-          ok: false,
-          error: `evalInFrame: could not enter frame (${opts.frame})`,
-          phase: "frame",
-        };
-      }
-      this.frameSelector = opts.frame;
-    }
+    const attempt: { result?: EvalResult } = {};
     try {
-      const argsJson = JSON.stringify(opts.args ?? {});
-      const wrapped = `(async function (args) {\n${opts.script}\n})(${argsJson})`;
-      const value = await page.evaluate(wrapped);
-      return { ok: true, value };
-    } catch (err) {
+      return await this.inSelectedFrame(async (page, frame) => {
+        const run = async (): Promise<EvalResult> => {
+          try {
+            const argsJson = JSON.stringify(opts.args ?? {});
+            const wrapped = `(async function (args) {\n${opts.script}\n})(${argsJson})`;
+            attempt.result = { ok: true, value: await page.evaluate(wrapped) };
+          } catch (error) {
+            attempt.result = {
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+              phase: "script",
+            };
+          }
+          return attempt.result;
+        };
+        if (opts.frame === undefined) return run();
+        return (
+          (await frame.inChild(opts.frame, run)) ?? {
+            ok: false,
+            error: `evalInFrame: could not enter frame (${opts.frame})`,
+            phase: "frame",
+          }
+        );
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!attempt.result) return { ok: false, error: message, phase: "frame" };
       return {
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
-        phase: "script",
+        phase: "restore",
+        dispatchState: attempt.result.ok ? "dispatched" : "uncertain",
+        error: `Could not restore frame: ${message}`,
       };
-    } finally {
-      if (opts.frame !== undefined) {
-        if (previousFrame !== undefined) {
-          await page.switchToFrame(previousFrame, { optional: true });
-          this.frameSelector = previousFrame;
-        } else {
-          await page.switchToMain();
-          this.frameSelector = undefined;
-        }
-      }
     }
   }
 
@@ -1465,10 +1511,7 @@ export class BrowserPilotDriver implements Driver {
    * prior `switch_frame` step entered, so this needs no extra frame handling of its own.
    */
   async evaluateExpression(expression: string): Promise<unknown> {
-    const page = this.requirePage() as Page & {
-      evaluate<T = unknown>(expression: string): Promise<T>;
-    };
-    return page.evaluate(expression);
+    return this.inSelectedFrame((page) => page.evaluate(expression));
   }
 
   /** Conservative DOM-only capture policy. Opaque pixels and secret-bearing runs abstain. */
@@ -1477,8 +1520,7 @@ export class BrowserPilotDriver implements Driver {
     redactor?: Redactor;
   }): Promise<JevVisualEvidence> {
     const page = this.requirePage();
-    if (page.getCurrentFrame() !== null || this.frameSelector)
-      throw new Error("jev_transform_unknown");
+    if (this.currentFrame() !== null) throw new Error("jev_transform_unknown");
     if (opts.refs.length > 200) throw new Error("jev_result_invalid");
     // A known secret might be rendered through CSS, a glyph, or a previous operation. Until
     // region masking has a verified contract, never upload pixels from such a run.
@@ -1602,7 +1644,7 @@ export class BrowserPilotDriver implements Driver {
       evidence,
       async () =>
         page === this.requirePage() &&
-        page.getCurrentFrame() === null &&
+        this.currentFrame() === null &&
         JSON.stringify(before) === JSON.stringify(await inspect()),
     );
     return evidence;
@@ -1682,24 +1724,63 @@ export class BrowserPilotDriver implements Driver {
   // --- page signature ---
 
   async captureStateSignature(opts?: SignatureOpts): Promise<string> {
-    // Phase 7 Change 4: `opts.mode` is now REAL against browser-pilot 0.1.0.
-    //  - 'structure' → bp's role-tree `captureStructureSignature` ("{urlPath}|{hash}").
-    //  - 'text' / absent → bp's text-hash `captureStateSignature` ("{url}|{hash}") — the
-    //    baseline, byte-identical to before, so default behaviour is unchanged.
-    const page = this.requirePage();
-    if (opts?.mode === "structure") {
-      // Layer 2: forward `[cache] ignore_regions` as browser-pilot's structural `maskSelectors`,
-      // so a masked subtree is excluded from the struct hash too (matches the masked-text side).
-      return opts.maskSelectors && opts.maskSelectors.length > 0
-        ? bpCaptureStructureSignature(page, { maskSelectors: opts.maskSelectors })
-        : bpCaptureStructureSignature(page);
-    }
-    return bpCaptureStateSignature(page);
+    const structure = opts?.mode === "structure";
+    const mask = opts?.maskSelectors?.length ? { maskSelectors: opts.maskSelectors } : undefined;
+    // Hash the caller's main-page snapshot without changing its refs or the selected frame.
+    if (structure && opts.snapshot) return bpCaptureStructureSignature(opts.snapshot, mask);
+    return this.withPage((page, frame) =>
+      frame.inMain(() =>
+        retrySnapshotConflict(
+          () =>
+            structure ? bpCaptureStructureSignature(page, mask) : bpCaptureStateSignature(page),
+          this.hostOptions.acquisitionContext,
+        ),
+      ),
+    );
   }
 
   // -------------------------------------------------------------------------
   // internals
   // -------------------------------------------------------------------------
+
+  /** Serialize the whole operation, including restoration if the caller stops awaiting a read. */
+  private withPage<T>(work: (page: Page, frame: FrameContext) => Promise<T>): Promise<T> {
+    const page = this.requirePage();
+    const operation = this.pageOperations.then(() => {
+      this.admitPageOperation(page);
+      let frame = this.frameContexts.get(page);
+      if (!frame) {
+        frame = new FrameContext(page, this.actionTimeoutMs);
+        this.frameContexts.set(page, frame);
+      }
+      return work(page, frame);
+    });
+    this.pageOperations = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
+  }
+
+  private inSelectedFrame<T>(work: (page: Page, frame: FrameContext) => Promise<T>): Promise<T> {
+    return this.withPage(async (page, frame) => {
+      await frame.ensureSelected();
+      this.admitPageOperation(page);
+      return work(page, frame);
+    });
+  }
+
+  private admitPageOperation(page: Page): void {
+    const context = this.hostOptions.acquisitionContext;
+    context?.signal.throwIfAborted();
+    if (
+      this.activePage !== page ||
+      (context?.deadline !== undefined && Date.now() >= context.deadline)
+    )
+      throw Object.assign(new Error("Page operation cancelled before dispatch"), {
+        dispatchState: "not_dispatched",
+      });
+  }
 
   private requirePage(): Page {
     if (!this.activePage) {
@@ -1712,6 +1793,23 @@ export class BrowserPilotDriver implements Driver {
 // ---------------------------------------------------------------------------
 // pure helpers (module-private)
 // ---------------------------------------------------------------------------
+
+function failedBatchBeforeInput(steps: Step[], error: Error): BatchResult {
+  return {
+    success: false,
+    totalDurationMs: 0,
+    steps: steps.map((step, index) => ({
+      index,
+      action: step.action,
+      success: false,
+      durationMs: 0,
+      error: error.message,
+      dispatchState: "not_dispatched",
+      retrySafe: true,
+      attempts: 0,
+    })),
+  };
+}
 
 /**
  * Build the `ActionOptions` (optional/timeout) browser-pilot single-actions accept. The action

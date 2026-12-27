@@ -78,10 +78,10 @@ browserTest(
     let calls = 0;
     try {
       const flowPath = join(folder, "flow.toml");
-      const flow = (await Bun.file("examples/flows/jev/baseline.toml").text()).replace(
-        "http://localhost:3000",
-        `http://127.0.0.1:${server.port}`,
-      );
+      const flow = (await Bun.file("examples/flows/jev/baseline.toml").text())
+        .replace("http://localhost:3000", `http://127.0.0.1:${server.port}`)
+        // Keep this scenario on the model path even when L1 can resolve a literal name.
+        .replace('target = "the Continue button"', 'target = "the forward action"');
       await Bun.write(flowPath, flow);
       const config = resolveConfigWithDefaults([
         {
@@ -133,6 +133,7 @@ browserTest(
       const lockPath = join(folder, "flow.lock.toml");
       const lock = await readFile(lockPath, "utf8");
       expect(lock).not.toContain("ref:e");
+      expect(lock).toContain("ai_chosen = true");
       calls = 0;
       const warm = await runFlow({ ...options, frozen: true, noLockWrite: true });
       expect(warm.exitCode).toBe(0);

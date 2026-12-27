@@ -327,7 +327,7 @@ describe("actOnPick — AI-tier pick candidate ordering", () => {
     // (1) The action array leads with the authoritative ref — NOT the bare `role:button`.
     const selectors = batchSelectors(d);
     expect(selectors[0]).toBe("ref:e2");
-    expect(selectors).toEqual(["ref:e2", "role:button"]);
+    expect(selectors).toEqual(["ref:e2"]);
 
     // (2) Lock learning re-derives a DURABLE selector from the CHOSEN element (e2's testid), because
     // `selectorUsedToStrategy("ref:e2")` is null. It must be e2's testid, never the bare `role:button`.
@@ -501,29 +501,37 @@ describe("actOnPick — AI-tier pick candidate ordering", () => {
     expect(exec.durableSelector).not.toBe('[data-cmd="dup"]');
   });
 
-  test("a pick with NO ref emits only the selector (never ref:undefined)", async () => {
-    const chosen = makeRankedCandidate({
-      role: "button",
-      name: "Save",
-      selector: "role:button:Save",
-    }); // no `ref`
-    const d = new MockDriver();
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Save"));
+  test.each([false, true])(
+    "ref-less ranking requires a unique snapshot ref (%s)",
+    async (resolved) => {
+      const chosen = makeRankedCandidate({
+        role: "button",
+        name: "Save",
+        selector: "role:button:Save",
+      });
+      const d = new MockDriver();
+      d.enqueueBatchResult(makeSuccessBatch("ref:e2"));
 
-    const exec = await actOnPick(clickStep("s1", "save"), ctxFor(d), {
-      tier: "L2",
-      chosen,
-      elements: [],
-      ranked: [chosen],
-      signatureBasis: { sig: "sig", url: "http://x" },
-      intentText: "save",
-      action: "click",
-    });
+      const exec = await actOnPick(clickStep("s1", "save"), ctxFor(d), {
+        tier: "L2",
+        chosen,
+        elements: resolved
+          ? [makeInteractiveElement({ ref: "e2", role: "button", name: "Save" })]
+          : [],
+        ranked: [chosen],
+        signatureBasis: { sig: "sig", url: "http://x" },
+        intentText: "save",
+        action: "click",
+      });
 
-    const selectors = batchSelectors(d);
-    expect(selectors).toEqual(["role:button:Save"]); // exactly one entry, no ref rung
-    expect(selectors.some((s) => s.includes("ref:undefined"))).toBe(false);
-    expect(exec.ok).toBe(true);
-    expect(exec.strategy).toBe("role_name");
-  });
+      expect(exec.ok).toBe(resolved);
+      expect(d.callsTo("batch")).toHaveLength(resolved ? 1 : 0);
+      if (resolved) {
+        expect(batchSelectors(d)).toEqual(["ref:e2"]);
+        expect(exec.durableSelector).toBe("role:button:=Save");
+      } else {
+        expect(exec.dispatchState).toBe("not_dispatched");
+      }
+    },
+  );
 });

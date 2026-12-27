@@ -157,7 +157,7 @@ describe("L1 — durableSelector is NEVER ref:eN", () => {
     expect(r.selectorUsed).toBe("ref:e7");
     // strategy mapped from ref is null at the driver level, but we re-derive from the element:
     expect(r.strategy).toBe("role_name");
-    expect(r.durableSelector).toBe("role:button:Submit order");
+    expect(r.durableSelector).toBe("role:button:=Submit order");
     expect(r.durableSelector?.startsWith("ref:")).toBe(false);
   });
 
@@ -181,15 +181,21 @@ describe("L1 — durableSelector is NEVER ref:eN", () => {
     const r = await resolveL1(clickStep({ target: "Submit order" }), ctxFor(d));
     expect(r.strategy).toBe("testid");
     expect(r.durableSelector).toBe("[data-testid='submit-order']");
-    // the testid rung was offered ahead of role_name in the batch array.
     const sent =
       (d.callsTo("batch")[0]!.args[0] as Array<{ selector: string[] }>)[0]?.selector ?? [];
-    expect(sent).toEqual([
-      "ref:e7",
-      "[data-testid='submit-order']",
-      "role:button:Submit order",
-      "text:Submit order",
-    ]);
+    expect(sent).toEqual(["ref:e7"]);
+    expect(r.confirmedStrategies).toContainEqual({
+      selector: "[data-testid='submit-order']",
+      kind: "testid",
+    });
+    expect(r.confirmedStrategies).toContainEqual({
+      selector: "role:button:=Submit order",
+      kind: "role_name",
+    });
+    expect(r.confirmedStrategies).toContainEqual({
+      selector: "text:=Submit order",
+      kind: "scoped_text",
+    });
   });
 });
 
@@ -213,11 +219,8 @@ describe("L1 — role verification for scoped_text (risk #8)", () => {
     d.setBatchResult(makeBatchResult([makeStepResult({ success: true })]));
 
     const r = await resolveL1(clickStep({ target: "Create order" }), ctxFor(d));
-    // The selectors we send must NOT contain a text: selector for the code element.
-    const batchCall = d.callsTo("batch")[0];
-    const sentStep = (batchCall!.args[0] as Array<{ selector: string[] }>)[0];
-    const sentSelectors = sentStep?.selector ?? [];
-    expect(sentSelectors.some((s) => s === "text:Create order")).toBe(false);
+    // Neither the non-interactive exact match nor the unrelated button authorizes input.
+    expect(d.callsTo("batch")).toHaveLength(0);
     // And no candidate should be the code element.
     expect(r.candidates?.some((c) => c.role === "code")).toBe(false);
   });
@@ -232,13 +235,15 @@ describe("L1 — role verification for scoped_text (risk #8)", () => {
       }),
     );
     d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Create order" })]);
-    // Force the text: rung to win to prove it was offered.
-    d.setBatchResult(makeSuccessBatch("text:Create order"));
+    d.setBatchResult(makeSuccessBatch("ref:e1"));
     const r = await resolveL1(clickStep({ target: "Create order" }), ctxFor(d));
     const sent =
       (d.callsTo("batch")[0]!.args[0] as Array<{ selector: string[] }>)[0]?.selector ?? [];
-    expect(sent).toContain("text:Create order");
-    expect(r.strategy).toBe("scoped_text");
+    expect(sent).toEqual(["ref:e1"]);
+    expect(r.confirmedStrategies).toContainEqual({
+      selector: "text:=Create order",
+      kind: "scoped_text",
+    });
   });
 });
 
@@ -403,7 +408,7 @@ describe("L1 — ambiguity veto is gated on the WINNING element", () => {
     expect(r.escalate).toBe(true);
   });
 
-  test("(c) testid winner bypasses the veto even amid a close cluster (unchanged)", async () => {
+  test("(c) an authored testid resolves two equal names", async () => {
     const d = new MockDriver();
     d.setSnapshot(
       makeSnapshot({
@@ -425,7 +430,10 @@ describe("L1 — ambiguity veto is gated on the WINNING element", () => {
     // A testid is DOM-unique by construction → an exact match, never ambiguous.
     d.setBatchResult(makeSuccessBatch("[data-testid='continue-primary']"));
 
-    const r = await resolveL1(clickStep({ target: "Continue" }), ctxFor(d));
+    const r = await resolveL1(
+      clickStep({ target: ["[data-testid='continue-primary']", "Continue"] }),
+      ctxFor(d),
+    );
     expect(r.ok).toBe(true);
     expect(r.escalate).toBe(false);
     expect(r.strategy).toBe("testid");
@@ -520,13 +528,13 @@ describe("L1 — iframe mis-resolution guard", () => {
       makeSnapshot({
         interactiveElements: [
           // The look-alike parent — NOT the iframe submit button, but ranks for the NL intent.
-          makeInteractiveElement({ ref: "e6", role: "button", name: "Fill Iframe Form" }),
+          makeInteractiveElement({ ref: "e6", role: "button", name: "Submit" }),
         ],
       }),
     );
-    d.setResolveAll([makeRankedCandidate({ ref: "e6", role: "button", name: "Fill Iframe Form" })]);
+    d.setResolveAll([makeRankedCandidate({ ref: "e6", role: "button", name: "Submit" })]);
     // If the guard failed to fire, the batch would "succeed" on the look-alike (silent false positive).
-    d.setBatchResult(makeSuccessBatch("role:button:Fill Iframe Form"));
+    d.setBatchResult(makeSuccessBatch("role:button:Submit"));
     return d;
   }
 

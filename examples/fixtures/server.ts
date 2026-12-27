@@ -331,7 +331,7 @@ function rerenderPage(): string {
 //   - The real target (data-testid="overlays-cta", "Place order") is underneath.
 //
 // Happy path:
-//   1. click data-testid="cookie-accept"  (dismiss overlay — the auto-repair step)
+//   1. click data-testid="cookie-accept" (explicitly dismiss the overlay)
 //   2. click data-testid="overlays-cta"
 //
 // Expected assertable end-state:

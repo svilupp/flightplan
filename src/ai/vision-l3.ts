@@ -106,6 +106,7 @@ async function actOnVisionDecision(
   const exec = await actOnPick(step, ctx, {
     tier: "L3",
     chosen: ranked[d.index]!,
+    snapshot: gathered.snapshot,
     elements,
     ranked,
     signatureBasis,

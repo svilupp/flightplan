@@ -8,9 +8,9 @@
 //
 // §4 priority (PLAN.md §4 / §5 Phase 2):
 //   1) testid     — real DOM `data-testid`/`data-test`/`data-qa` attribute  → `[data-testid=…]`
-//   2) role_name  — accessible role + accessible name  → `role:Role:Name`
+//   2) role_name  — accessible role + accessible name  → `role:Role:=Name`
 //   3) label      — `aria-label` / `placeholder` attribute  → `[aria-label=…]` / `[placeholder=…]`
-//   4) scoped_text— visible text, INTERACTIVE-ROLE-ONLY (role verified; risk #8)  → `text:…`
+//   4) scoped_text— visible text, INTERACTIVE-ROLE-ONLY (role verified; risk #8)  → `text:=…`
 //   5) structural_fingerprint — a11y-tree structural fingerprint  → `fingerprint:…`
 //
 // The `testid` and `label` rungs read real DOM attributes off `InteractiveElement.attributes`,
@@ -20,8 +20,10 @@
 // rest. Author HINTS shaped like a testid still yield a `testid` strategy via `buildHintCandidates`.
 
 import type { InteractiveElement } from "../driver/index.ts";
+import { exactRoleSelector, exactTextSelector } from "../driver/normalize-selector.ts";
 import type { Strategy } from "../types.ts";
 import { isInteractiveRole } from "./fuzzy.ts";
+import { resolveSelectorToElement } from "./revalidate.ts";
 import type { BatchActionVerb, StrategyCandidate } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -46,9 +48,9 @@ function escapeAttrValue(v: string): string {
 export function testidSelectorForElement(el: InteractiveElement): string | undefined {
   const attrs = el.attributes;
   if (!attrs) return undefined;
-  const testid = attrs["data-testid"] ?? attrs["data-test"] ?? attrs["data-qa"];
-  if (testid && testid.trim().length > 0) {
-    return `[data-testid='${escapeAttrValue(testid)}']`;
+  for (const key of ["data-testid", "data-test", "data-qa"]) {
+    const testid = attrs[key];
+    if (testid && testid.trim().length > 0) return `[${key}='${escapeAttrValue(testid)}']`;
   }
   return undefined;
 }
@@ -71,7 +73,7 @@ export interface DurableContext {
 }
 
 /**
- * role_name selector: `role:Role:Name` (browser-pilot's interactive role+name special). For a
+ * role_name selector: `role:Role:=Name` (browser-pilot's interactive role+name special). For a
  * NAMELESS element with sibling context, derive the POSITIONAL `role:Role[N]` (Fix 2) — N = the
  * element's 1-based index among same-role siblings in DOM order — which is DISCRIMINATING (resolves
  * to exactly one element) and L0-replayable. Without context (legacy callers) a nameless element
@@ -84,7 +86,7 @@ export function roleNameSelectorForElement(
 ): string | undefined {
   if (!el.role) return undefined;
   if (el.name && el.name.trim().length > 0) {
-    return `role:${el.role}:${el.name}`;
+    return exactRoleSelector(el.role, el.name);
   }
   // Nameless: prefer a POSITIONAL selector when we can compute a stable 1-based DOM index.
   if (ctx?.siblings) {
@@ -165,7 +167,7 @@ export function labelSelectorForElement(el: InteractiveElement): string | undefi
 export function scopedTextSelectorForElement(el: InteractiveElement): string | undefined {
   if (!el.name || el.name.trim().length === 0) return undefined;
   if (!isInteractiveRole(el.role)) return undefined; // ROLE VERIFICATION
-  return `text:${el.name}`;
+  return exactTextSelector(el.name);
 }
 
 /**
@@ -227,18 +229,8 @@ export function strategyForElement(el: InteractiveElement, ctx?: DurableContext)
 // ---------------------------------------------------------------------------
 
 /**
- * Build the ORDERED `StrategyCandidate[]` for a single targeted element, in §4 priority. This is
- * the array L1 passes (as `.selector`s) to `driver.batch`. Each rung is included only if its
- * selector is derivable off the (attribute-enriched) element: testid → role_name → label →
- * scoped_text, with testid/label present whenever the element carries the corresponding attribute.
- *
- * The `ref:eN` is prepended FIRST (PLAN.md §7 / FINDINGS §4: refs preempt position and resolve
- * in ~3ms) so the action lands on exactly the element we matched THIS cycle, while the durable
- * selectors that follow are what we LEARN the winning strategy from. (If bp resolves via the ref,
- * `selectorUsed` is `ref:eN` → strategy `null` → we re-derive the durable selector for the lock.)
- *
- * The structural-fingerprint rung is intentionally NOT added as a live batch entry (it is a
- * durable-selector token of last resort — see `structuralFingerprintForElement`).
+ * Build the current ref and the durable selectors derivable from an enriched snapshot element.
+ * The ref is used for input. The test ID, role/name, label and text entries are used for learning.
  */
 export function buildStrategyArray(
   el: InteractiveElement,
@@ -264,6 +256,19 @@ export function buildStrategyArray(
   if (text) candidates.push({ selector: text, strategy: "scoped_text", element: el });
 
   return candidates;
+}
+
+/** Keep only selectors whose pre-action identity is the chosen snapshot element. */
+export function confirmedSelectors(
+  candidates: readonly StrategyCandidate[],
+  element: InteractiveElement,
+  elements: readonly InteractiveElement[],
+): StrategyCandidate[] {
+  return candidates.filter(
+    ({ selector }) =>
+      selector === `ref:${element.ref}` ||
+      resolveSelectorToElement(selector, elements)?.ref === element.ref,
+  );
 }
 
 /**

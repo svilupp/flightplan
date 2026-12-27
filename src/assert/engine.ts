@@ -137,11 +137,26 @@ export async function runAssertion(
       when: assertionPhase(assertion),
     };
   }
-  result.outcome = result.pass ? "pass" : "fail";
+  result.outcome ??= result.pass ? "pass" : "fail";
   // Stamp the resolved phase (the evaluator defaults it to 'after').
   result.when = assertionPhase(assertion);
   result.purpose = assertionPurpose(assertion);
   return result;
+}
+
+/** Observe an after-assertion once, without polling or invoking an AI judge. */
+export async function observeAssertion(
+  assertion: Assertion,
+  ctx: AssertContext,
+  snapshot: NonNullable<ConditionOpts["snapshot"]>,
+): Promise<NonNullable<AssertionResult["outcome"]>> {
+  if (assertion.type === "ai_judge" || assertion.type === "result") return "unknown";
+  const result = await evaluateDeterministic(assertion, {
+    ...resolveConditionOpts(assertion, ctx),
+    timeoutMs: 0,
+    snapshot,
+  });
+  return result.outcome ?? (result.pass ? "pass" : "fail");
 }
 
 /**

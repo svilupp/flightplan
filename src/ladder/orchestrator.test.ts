@@ -269,7 +269,7 @@ describe("orchestrator — dispatch boundary", () => {
 });
 
 describe("orchestrator — auto-repair (Phase 5, Unit D) wires between L1 and the AI climb", () => {
-  test("covered → overlay dismissed + retry resolves at L1; AI never consulted", async () => {
+  test("transient cover clears and retry resolves at L1; AI never consulted", async () => {
     const d = ranksTo(new MockDriver(), "Create order");
     d.setSnapshot(snapshotWith("Create order"));
     d.enqueueBatchResult(
@@ -284,11 +284,17 @@ describe("orchestrator — auto-repair (Phase 5, Unit D) wires between L1 and th
         return { ...prior, tier: "L2", ok: true, escalate: false };
       },
     };
-    const { execution, attempts } = await resolveStep(clickStep(), { driver: d, now: () => 0, ai });
+    const { execution, attempts } = await resolveStep(clickStep(), {
+      driver: d,
+      now: () => 0,
+      sleep: async () => {},
+      ai,
+    });
     expect(execution.ok).toBe(true);
     expect(execution.tier).toBe("L1");
     expect(l2Called).toBe(false);
-    expect(d.callsTo("press").some((c) => c.args[0] === "Escape")).toBe(true);
+    expect(d.callsTo("press")).toHaveLength(0);
+    expect(d.callsTo("click")).toHaveLength(0);
     // the repair retry is surfaced as an extra L1 resolution_attempt carrying a repair: note.
     expect(attempts.some((a) => a.note?.startsWith("repair:covered"))).toBe(true);
     expect(attempts.map((a) => a.tier)).toEqual(["L0", "L1", "L1"]);
@@ -548,7 +554,7 @@ describe("orchestrator — `startTier: 'L3'` (AI-only vision baseline)", () => {
   });
 });
 
-describe("orchestrator — cross-origin frame bypass (after switch_frame)", () => {
+describe("orchestrator — authored targeting in frames", () => {
   test("in a frame context, a css: target dispatches directly (via dispatchResolved/batch) with NO snapshot and NO attempts", async () => {
     const d = new MockDriver();
     await d.switchToFrame("[data-iframe]"); // enters frame context: currentFrame() !== null
@@ -647,7 +653,7 @@ describe("orchestrator — cross-origin frame bypass (after switch_frame)", () =
     expect(d.callsTo("batch")).toHaveLength(1);
   });
 
-  test("a same-origin iframe (isCrossOriginFrame() === false) is routed through the NORMAL ladder, not bypassed", async () => {
+  test("a same-origin iframe dispatches the authored selector directly", async () => {
     const d = new MockDriver();
     await d.switchToFrame("[data-iframe]");
     d.setCrossOriginFrame(false);
@@ -657,11 +663,13 @@ describe("orchestrator — cross-origin frame bypass (after switch_frame)", () =
     const step: Step = { id: "fill_card", do: "fill", target: "css:#cardNumber", value: "4242" };
     const { execution, attempts } = await resolveStep(step, { driver: d, now: () => 0 });
 
-    // The normal ladder ran (snapshot + attempts recorded) — healing/lock write-back is intact for
-    // a same-origin iframe once the driver can prove it isn't a genuine OOPIF.
-    expect(attempts.length).toBeGreaterThan(0);
-    expect(d.callsTo("snapshot").length).toBeGreaterThan(0);
+    expect(attempts).toHaveLength(0);
+    expect(d.callsTo("snapshot")).toHaveLength(0);
     expect(execution.ok).toBe(true);
+    expect(execution.durableSelector).toBeUndefined();
+    expect(d.callsTo("batch")[0]?.args[0]).toEqual([
+      expect.objectContaining({ selector: ["#cardNumber"] }),
+    ]);
   });
 
   test("outside a frame context, the same css: target runs the normal ladder (unchanged)", async () => {
@@ -677,7 +685,7 @@ describe("orchestrator — cross-origin frame bypass (after switch_frame)", () =
     expect(d.callsTo("snapshot").length).toBeGreaterThan(0);
   });
 
-  test("in a frame context, a non-css target fails clean pointing at `css:`", async () => {
+  test("in a frame context, natural language alone asks for an authored selector", async () => {
     const d = new MockDriver();
     await d.switchToFrame("[data-iframe]");
 
@@ -690,25 +698,27 @@ describe("orchestrator — cross-origin frame bypass (after switch_frame)", () =
     const { execution, attempts } = await resolveStep(step, { driver: d, now: () => 0 });
 
     expect(execution.ok).toBe(false);
-    expect(execution.error).toMatch(/css:/);
+    expect(execution.error).toMatch(/add an explicit selector/);
     expect(attempts).toHaveLength(0);
     expect(d.callsTo("snapshot")).toHaveLength(0);
     expect(d.callsTo("fill")).toHaveLength(0);
   });
 
-  test("in a frame context, a bare (non-css:-prefixed) selector falls through to the normal ladder unchanged", async () => {
-    // A same-origin-iframe target reachable by an ordinary selector must keep working exactly as
-    // before (L1's relaxed iframe guard) — the frame bypass only intercepts explicit `css:`
-    // targets; it never hard-fails a target that still carries a real (non-css:) selector entry.
+  test("in a frame context, an authored attribute selector goes straight to the driver", async () => {
     const d = new MockDriver();
     await d.switchToFrame("[data-iframe]");
     d.setSnapshot(snapshotWith("Card number"));
     d.setBatchResult(makeSuccessBatch("[data-testid=card]"));
 
     const step: Step = { id: "fill_card", do: "fill", target: "[data-testid=card]", value: "4242" };
-    const { attempts } = await resolveStep(step, { driver: d, now: () => 0 });
+    const { attempts, execution } = await resolveStep(step, { driver: d, now: () => 0 });
 
-    expect(attempts.length).toBeGreaterThan(0); // the normal L0/L1 walk ran, not the bypass.
+    expect(attempts).toHaveLength(0);
+    expect(execution.ok).toBe(true);
+    expect(d.callsTo("snapshot")).toHaveLength(0);
+    expect(d.callsTo("batch")[0]?.args[0]).toEqual([
+      expect.objectContaining({ selector: ["[data-testid=card]"] }),
+    ]);
   });
 });
 

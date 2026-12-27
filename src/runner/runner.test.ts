@@ -32,6 +32,7 @@ import {
 } from "../driver/index.ts";
 import { NavigationFailure } from "../driver/navigation.ts";
 import { computeSourceHash } from "../flow/index.ts";
+import { describeBoundTarget } from "../flow/normalize-target.ts";
 import { emptyLock, loadLockFile, writeLockFile } from "../lock/index.ts";
 import {
   DEFAULT_CONNECT_CONFIG,
@@ -993,7 +994,7 @@ description = "lock manager"
 [[steps]]
 id = "act"
 do = "click"
-target = ["text:Primary", "click the primary button"]
+target = ["text:Primary", "the primary button"]
 `;
 
   /** The sidecar lock path the runner derives for a flow (mirrors defaultLockPath). */
@@ -1027,7 +1028,7 @@ target = ["text:Primary", "click the primary button"]
 
     const learned = await loadLockFile(lockPath);
     expect(learned.targets[0]?.step).toBe("act");
-    expect(learned.targets[0]?.strategies?.[0]?.selector).toBe("role:button:Primary");
+    expect(learned.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Primary");
 
     // --- Run 2: identical driver state → the stored signature matches → L0 hit + replay. ---
     const d2 = new MockDriver();
@@ -1047,7 +1048,7 @@ target = ["text:Primary", "click the primary button"]
     // records the extra green on its track record (greens 1 → 2), so the winner selector is
     // unchanged while its `greens` accumulates — a self-ordering playbook, not a frozen cache.
     const after = await loadLockFile(lockPath);
-    expect(after.targets[0]?.strategies?.[0]?.selector).toBe("role:button:Primary");
+    expect(after.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Primary");
     expect(after.targets[0]?.strategies?.[0]?.greens).toBe(
       (learned.targets[0]?.strategies?.[0]?.greens ?? 0) + 1,
     );
@@ -1077,7 +1078,7 @@ target = ["text:Primary", "click the primary button"]
     const lock = emptyLock("test.lock", computeSourceHash(CLICK_FLOW), "lock manager");
     lock.targets.push({
       step: "act",
-      target: "the primary button",
+      target: describeBoundTarget(["text:Primary", "the primary button"])!,
       // url_glob matches the run's page so L0 reaches the signature gate…
       match: { url_glob: "http://localhost:3000/*", sig: "text:STALE|aaa;struct:/x|bbb" },
       // …but the stored selector has drifted from what L1 now resolves.
@@ -1119,7 +1120,7 @@ target = ["text:Primary", "click the primary button"]
 
     // The lock was rewritten: new winner promoted to the top of the portfolio, old one demoted.
     const healed = await loadLockFile(lockPath);
-    expect(healed.targets[0]?.strategies?.[0]?.selector).toBe("role:button:Primary");
+    expect(healed.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Primary");
     expect(
       healed.targets[0]?.strategies?.some((s) => s.selector === "role:button:OldPrimary"),
     ).toBe(true);
@@ -1520,7 +1521,7 @@ target = "Save"
     expect(driver.callsTo("batch")).toHaveLength(1);
   });
 
-  test("a deterministic postcondition rescues an uncertain at-most-once dispatch without retry", async () => {
+  test("an already-true postcondition cannot rescue an uncertain at-most-once dispatch", async () => {
     const FLOW = `
 version = 1
 kind = "flow"
@@ -1547,6 +1548,7 @@ text = "Committed"
         interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Save" })],
       }),
     );
+    driver.importRefMap({ e1: 101 });
     driver.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Save" })]);
     driver.setBatchResult(
       makeBatchResult(
@@ -1567,8 +1569,8 @@ text = "Committed"
     );
 
     const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-    expect(result.summary.verdict).toBe("passed");
-    expect(result.summary.steps[0]?.transportAmbiguous).toBe(true);
+    expect(result.summary.verdict).toBe("inconclusive");
+    expect(result.summary.steps[0]).toMatchObject({ ok: false, dispatchState: "uncertain" });
     expect(driver.callsTo("batch")).toHaveLength(1);
   });
 });
@@ -1662,7 +1664,7 @@ text = "SAVED-OK"
     expect(await Bun.file(lockPath).exists()).toBe(true);
     const learned = await loadLockFile(lockPath);
     expect(learned.targets[0]?.step).toBe("act");
-    expect(learned.targets[0]?.strategies?.[0]?.selector).toBe("role:button:Primary");
+    expect(learned.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Primary");
   });
 
   test("warm L0 replay whose after-assertion FAILS does NOT promote the portfolio (greens frozen, lock byte-stable)", async () => {
@@ -1880,10 +1882,11 @@ id="required-check"
 do="assert"
 assert=[{type="url",url="https://example.test/missing",match="exact",timeout_ms=1}]
 `);
-  const driver = new MockDriver().setSnapshot(makeSnapshot({ url: "https://example.test/ready" }));
+  const driver = new MockDriver().setSnapshot(makeSnapshot({ url: "https://example.test/source" }));
   const goto = driver.goto.bind(driver);
   driver.goto = async (url, options) => {
     await goto(url, options);
+    driver.setSnapshot(makeSnapshot({ url }));
     throw new NavigationFailure(new Error("settle timeout"), 2000, "settle");
   };
   const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));

@@ -8,6 +8,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   MockDriver,
+  makeInteractiveElement,
   makeRankedCandidate,
   makeSnapshot,
   makeSuccessBatch,
@@ -82,9 +83,13 @@ function prior(): StepExecution {
 describe("resolveL2 — chooser chain", () => {
   test("a JEV-pick chooser acts via actOnPick (tier L2)", async () => {
     const d = new MockDriver();
-    d.setSnapshot(makeSnapshot({ interactiveElements: [] }));
+    d.setSnapshot(
+      makeSnapshot({
+        interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Go" })],
+      }),
+    );
     d.setResolveAll([makeRankedCandidate({ role: "button", name: "Go" })]);
-    d.setBatchResult(makeSuccessBatch("role:button:Go"));
+    d.setBatchResult(makeSuccessBatch("ref:e1"));
     const jev = scriptedChooser("jev", [{ kind: "pick", index: 0, confidence: 0.95 }]);
 
     const exec = await resolveL2([jev], clickStep(), prior(), ctxFor(d));
@@ -94,9 +99,13 @@ describe("resolveL2 — chooser chain", () => {
 
   test("JEV-abstain falls through to the LLM chooser in the SAME invocation", async () => {
     const d = new MockDriver();
-    d.setSnapshot(makeSnapshot({ interactiveElements: [] }));
+    d.setSnapshot(
+      makeSnapshot({
+        interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Go" })],
+      }),
+    );
     d.setResolveAll([makeRankedCandidate({ role: "button", name: "Go" })]);
-    d.setBatchResult(makeSuccessBatch("role:button:Go"));
+    d.setBatchResult(makeSuccessBatch("ref:e1"));
     const jev = scriptedChooser("jev", [{ kind: "abstain", reason: "jev: none_of_the_above" }]);
     const llm = scriptedChooser("llm", [
       { kind: "pick", index: 0, confidence: 0.8, note: "a hint" },
@@ -157,9 +166,13 @@ describe("resolveL2 — chooser chain", () => {
 
   test("a note is attached only when the picking chooser (LLM) returns one", async () => {
     const d = new MockDriver();
-    d.setSnapshot(makeSnapshot({ interactiveElements: [] }));
+    d.setSnapshot(
+      makeSnapshot({
+        interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Go" })],
+      }),
+    );
     d.setResolveAll([makeRankedCandidate({ role: "button", name: "Go" })]);
-    d.setBatchResult(makeSuccessBatch("role:button:Go"));
+    d.setBatchResult(makeSuccessBatch("ref:e1"));
     const jev = scriptedChooser("jev", [
       { kind: "pick", index: 0, confidence: 0.95, reason: "jev: choice" },
     ]);
@@ -172,7 +185,14 @@ describe("resolveL2 — chooser chain", () => {
 
 test("shadow compares original candidates after the authoritative action", async () => {
   const d = new MockDriver();
-  d.setSnapshot(makeSnapshot({ interactiveElements: [] }));
+  d.setSnapshot(
+    makeSnapshot({
+      interactiveElements: [
+        makeInteractiveElement({ ref: "e1", role: "button", name: "First" }),
+        makeInteractiveElement({ ref: "e2", role: "button", name: "Second" }),
+      ],
+    }),
+  );
   d.setResolveAll([
     makeRankedCandidate({ role: "button", ref: "e1", name: "First" }),
     makeRankedCandidate({ role: "button", ref: "e2", name: "Second" }),

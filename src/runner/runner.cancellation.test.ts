@@ -279,6 +279,22 @@ describe("run cancellation and deadlines", () => {
     gate.resolve();
   });
 
+  test("default interruption cleanup allows handback to finish after one second", async () => {
+    const { driver } = fixture();
+    const controller = new AbortController();
+    const control = new RunControl({ signal: controller.signal });
+    driver.teardown = async () => {
+      await Bun.sleep(1200);
+    };
+    control.attach(driver);
+    controller.abort();
+    try {
+      expect(await interruption(control.interrupted())).toMatchObject({ cleanup: "completed" });
+    } finally {
+      control.dispose();
+    }
+  });
+
   test("cancellation during a guarded emit call propagates instead of folding into a step failure", async () => {
     // Regression: a RunInterruptedError thrown mid-`emitCommand` used to be caught by the emit
     // step's own try/catch (a normal step-failure path) and surface as `{ok:false}`, which the

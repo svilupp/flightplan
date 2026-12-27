@@ -1,7 +1,7 @@
 // Tests for auto-repair (Unit D — Phase 5): covered/disabled/missing deterministic recovery.
 //
 // All offline against MockDriver with a fake clock (`ctx.sleep`) so the bounded waits are instant.
-// Covers: the failure-class mapping, each repair action (dismiss / poll / settle), the retry that
+// Covers: the failure-class mapping, each repair path (cover / poll / settle), the retry that
 // re-runs L1, the hard attempt/poll bounds (no infinite loop), and the no-repair-needed no-op.
 
 import { describe, expect, test } from "bun:test";
@@ -13,7 +13,6 @@ import {
   makeSnapshot,
   makeSuccessBatch,
 } from "../driver/index.ts";
-import { KeyboardPreflightError } from "../driver/keyboard.ts";
 import type { ClickStep, Step } from "../flow/types.ts";
 import { resolveL1 } from "./l1.ts";
 import { attemptRepair, mapFailureReason } from "./repair.ts";
@@ -85,95 +84,66 @@ describe("repair — mapFailureReason", () => {
 });
 
 describe("repair — covered", () => {
-  test("unavailable keyboard focus does not turn covered-click recovery into a harness error", async () => {
-    const driver = new MockDriver()
+  test("re-resolves a transient cover without Escape or a click on the cover", async () => {
+    const d = new MockDriver()
       .setSnapshot(snapshotWith("Create order"))
       .setResolveAll([CREATE_ORDER_CANDIDATE]);
-    driver.press = async () => {
-      throw new KeyboardPreflightError("background tab");
-    };
-    driver.setBatchResult(makeSuccessBatch("role:button:Create order"));
-    const result = await attemptRepair(
-      clickStep(),
-      {
-        ok: false,
-        tier: "L1",
-        failureReason: "covered",
-        escalate: true,
-        candidates: [],
-        coveringElement: { tag: "div", id: "overlay" },
-      },
-      { driver, now: () => 0 },
-      {},
-      {},
-    );
-    expect(result.repaired).toBe(true);
-    expect(result.execution.ok).toBe(true);
-    expect(driver.callsTo("click")[0]?.args[0]).toBe("#overlay");
-  });
-  test("dismisses the overlay (Escape + click #id) and retry resolves at L1", async () => {
-    const d = new MockDriver();
-    d.setSnapshot(snapshotWith("Create order"));
-    d.setResolveAll([CREATE_ORDER_CANDIDATE]);
     d.enqueueBatchResult(
       makeFailureBatch("covered", { coveringElement: { tag: "div", id: "cookie-banner" } }),
     );
     d.setBatchResult(makeSuccessBatch("role:button:Create order"));
-    const ctx: ResolveContext = { driver: d, now: () => 0 };
-
+    const clock = fakeSleep();
+    const ctx: ResolveContext = { driver: d, now: () => 0, sleep: clock.sleep };
     const l1 = await resolveL1(clickStep(), ctx);
     expect(l1.failureReason).toBe("covered");
 
-    const rep = await attemptRepair(clickStep(), l1, ctx, {}, {});
+    const rep = await attemptRepair(clickStep(), l1, ctx);
     expect(rep.repaired).toBe(true);
     expect(rep.kind).toBe("covered");
-    expect(rep.execution.ok).toBe(true);
-    expect(rep.execution.tier).toBe("L1");
-    // dismiss sequence: Escape, then an optional click on the overlay by its stable #id.
-    expect(d.callsTo("press").some((c) => c.args[0] === "Escape")).toBe(true);
-    expect(d.callsTo("click").some((c) => c.args[0] === "#cookie-banner")).toBe(true);
-    // exactly one repair attempt, surfaced with a repair: note.
+    expect(rep.execution).toMatchObject({ ok: true, tier: "L1" });
+    expect(d.callsTo("press")).toHaveLength(0);
+    expect(d.callsTo("click")).toHaveLength(0);
     expect(rep.attempts).toHaveLength(1);
     expect(rep.attempts[0]?.note).toMatch(/^repair:covered/);
     expect(rep.attempts[0]?.ok).toBe(true);
   });
 
-  test("dismisses by .class when the overlay has only a className", async () => {
-    const d = new MockDriver();
-    d.setSnapshot(snapshotWith("Create order"));
-    d.setResolveAll([CREATE_ORDER_CANDIDATE]);
-    d.enqueueBatchResult(
-      makeFailureBatch("covered", {
-        coveringElement: { tag: "div", className: "modal backdrop" },
-      }),
-    );
-    d.setBatchResult(makeSuccessBatch("role:button:Create order"));
-    const ctx: ResolveContext = { driver: d, now: () => 0 };
-
-    const l1 = await resolveL1(clickStep(), ctx);
-    const rep = await attemptRepair(clickStep(), l1, ctx, {}, {});
-    expect(rep.repaired).toBe(true);
-    // first class only.
-    expect(d.callsTo("click").some((c) => c.args[0] === ".modal")).toBe(true);
-  });
-
-  test("a permanently-covered page escalates after maxAttempts without looping (no model call)", async () => {
-    const d = new MockDriver();
-    d.setSnapshot(snapshotWith("Create order"));
-    d.setResolveAll([CREATE_ORDER_CANDIDATE]);
-    d.setBatchResult(
-      makeFailureBatch("covered", { coveringElement: { tag: "div", id: "cookie-banner" } }),
-    );
+  test("a persistent cover ends at the action deadline and names its class", async () => {
+    const d = new MockDriver()
+      .setSnapshot(snapshotWith("Create order"))
+      .setResolveAll([CREATE_ORDER_CANDIDATE])
+      .setBatchResult(
+        makeFailureBatch("covered", {
+          coveringElement: { tag: "div", className: "modal backdrop" },
+        }),
+      );
     const { ai, called } = spyAi();
-    const ctx: ResolveContext = { driver: d, now: () => 0, ai };
+    let now = 0;
+    const ctx: ResolveContext = {
+      driver: d,
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+      ai,
+      actionTimeoutMs: 80,
+    };
 
     const l1 = await resolveL1(clickStep(), ctx);
-    const rep = await attemptRepair(clickStep(), l1, ctx, {}, { maxAttempts: 2 });
+    const rep = await attemptRepair(clickStep(), l1, ctx, {}, { pollIntervalMs: 20 });
     expect(rep.repaired).toBe(false);
-    expect(rep.execution.escalate).toBe(true);
-    expect(rep.execution.failureReason).toBe("covered");
-    expect(rep.attempts).toHaveLength(2); // exactly maxAttempts — bounded, no infinite loop.
-    expect(called()).toBe(false); // repair is model-free.
+    expect(rep.execution).toMatchObject({
+      escalate: false,
+      failureReason: "covered",
+      dispatchState: "not_dispatched",
+    });
+    expect(rep.execution.error).toContain("modal backdrop");
+    expect(rep.execution.error).toContain("explicit dismiss step");
+    expect(now).toBe(80);
+    expect(rep.attempts).toHaveLength(3);
+    expect(d.callsTo("press")).toHaveLength(0);
+    expect(d.callsTo("click")).toHaveLength(0);
+    expect(called()).toBe(false);
   });
 });
 

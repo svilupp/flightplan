@@ -76,6 +76,56 @@ describe("per-assertion timeout_ms overrides the RunLimits default", () => {
   });
 });
 
+describe("assertion observations during navigation", () => {
+  const assertion: Assertion = { type: "text", text: "Thank you" };
+
+  function driverWithConflicts(conflicts: number) {
+    const driver = new MockDriver().setSnapshot(SNAP);
+    const snapshot = driver.snapshot.bind(driver);
+    let reads = 0;
+    driver.snapshot = async (opts) => {
+      if (++reads <= conflicts)
+        throw Object.assign(new Error("page navigated during capture"), {
+          name: "SnapshotRefConflict",
+        });
+      return snapshot(opts);
+    };
+    return { driver, reads: () => reads };
+  }
+
+  test("polls through conflicts until the assertion can be observed", async () => {
+    const { driver, reads } = driverWithConflicts(2);
+    const clock = new FakeClock();
+    const result = await runAssertion(assertion, ctx(driver, { clock }));
+    expect(result).toMatchObject({ pass: true, outcome: "pass" });
+    expect(reads()).toBe(3);
+    expect(clock.sleeps).toBe(2);
+  });
+
+  test("a single observation distinguishes a conflict from observed false", async () => {
+    const { driver, reads } = driverWithConflicts(1);
+    const observe = ctx(driver, { defaultTimeoutMs: 0 });
+    expect(await runAssertion(assertion, observe)).toMatchObject({
+      pass: false,
+      outcome: "unknown",
+    });
+    expect(reads()).toBe(1);
+    expect(await runAssertion({ type: "text", text: "Pending" }, observe)).toMatchObject({
+      pass: false,
+      outcome: "fail",
+    });
+    expect(reads()).toBe(2);
+  });
+
+  test("persistent conflicts remain unknown at the assertion deadline", async () => {
+    const { driver, reads } = driverWithConflicts(Infinity);
+    const clock = new FakeClock();
+    const result = await runAssertion(assertion, ctx(driver, { clock, defaultTimeoutMs: 75 }));
+    expect(result).toMatchObject({ pass: false, outcome: "unknown", durationMs: 75 });
+    expect(reads()).toBe(3);
+  });
+});
+
 describe("ai_judge routes to the clearly-marked Phase-4 stub", () => {
   test("runAssertion throws Phase4NotImplementedError (never silently passes)", async () => {
     const d = new MockDriver().setSnapshot(SNAP);

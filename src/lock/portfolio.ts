@@ -192,6 +192,7 @@ export function rankPortfolio(
   const kMax = opts.kMax ?? K_MAX;
   const scored = strategies.map((e) => ({ e, score: scoreEntry(e, now, halfLife) }));
   scored.sort((a, b) => {
+    if (a.e.greens > 0 !== b.e.greens > 0) return a.e.greens > 0 ? -1 : 1;
     // A drift-capped entry ALWAYS sinks below a non-capped one — even when recency has decayed
     // every score toward zero, a strategy that drifted must never out-rank one that did not on the
     // alphabetical tie-break alone (DESIGN §3.3 "drift resets confidence"). This dominates score.
@@ -339,6 +340,7 @@ export function dedupeEntries(entries: readonly StrategyEntry[]): StrategyEntry[
       continue;
     }
     prev.greens = Math.max(prev.greens, e.greens);
+    if (e.ai_chosen) prev.ai_chosen = true;
     prev.last_ok = laterIso(prev.last_ok, e.last_ok);
     prev.last_drift = laterIso(prev.last_drift, e.last_drift);
   }
@@ -347,6 +349,7 @@ export function dedupeEntries(entries: readonly StrategyEntry[]): StrategyEntry[
     const out: StrategyEntry = { kind: e.kind, selector: e.selector, greens: e.greens };
     if (e.last_ok !== undefined) out.last_ok = e.last_ok;
     if (e.last_drift !== undefined) out.last_drift = e.last_drift;
+    if (e.ai_chosen) out.ai_chosen = true;
     return out;
   });
 }
@@ -376,7 +379,7 @@ export interface PortfolioOutcome {
    * A freshly-learned winning selector NOT already in the portfolio (e.g. an L1 rebuild after a
    * clean miss). Added as a new entry (greens:1, last_ok:now) then ranked in.
    */
-  learned?: ReadonlyArray<{ kind: Strategy; selector: string }>;
+  learned?: ReadonlyArray<Pick<StrategyEntry, "kind" | "selector" | "ai_chosen">>;
 }
 
 /**
@@ -398,11 +401,19 @@ export function applyOutcome(
   const nowIso = new Date(now).toISOString();
   const agreed = new Set(outcome.agreed.map(entryKey));
   const drifted = new Set(outcome.drifted.map(entryKey));
+  const aiChoices = new Set(
+    (outcome.learned ?? []).filter((entry) => entry.ai_chosen).map(entryKey),
+  );
 
   const next: StrategyEntry[] = strategies.map((e) => {
     const key = entryKey(e);
     if (agreed.has(key)) {
-      return { ...e, greens: e.greens + 1, last_ok: nowIso };
+      return {
+        ...e,
+        greens: e.greens + 1,
+        last_ok: nowIso,
+        ...(aiChoices.has(key) ? { ai_chosen: true as const } : {}),
+      };
     }
     if (drifted.has(key)) {
       return { ...e, last_drift: nowIso };
@@ -413,7 +424,7 @@ export function applyOutcome(
   const present = new Set(next.map(entryKey));
   for (const l of outcome.learned ?? []) {
     if (present.has(entryKey(l))) continue;
-    next.push({ kind: l.kind, selector: l.selector, greens: 1, last_ok: nowIso });
+    next.push({ ...l, greens: 1, last_ok: nowIso });
     present.add(entryKey(l));
   }
 
@@ -426,10 +437,13 @@ export function applyOutcome(
 
 /** The ranked portfolio's winner (top entry), or undefined for an empty portfolio. */
 export function portfolioWinner(target: LockTarget): StrategyEntry | undefined {
-  return target.strategies?.[0];
+  return target.strategies?.find((entry) => entry.greens > 0);
 }
 
 /** Project a portfolio's non-winner entries to v1-style ranked candidates (for L0 replay batch). */
 export function portfolioToCandidates(strategies: readonly StrategyEntry[]): LockCandidate[] {
-  return strategies.slice(1).map((e) => ({ strategy: e.kind, selector: e.selector }));
+  return strategies
+    .filter((entry) => entry.greens > 0)
+    .slice(1)
+    .map((e) => ({ strategy: e.kind, selector: e.selector }));
 }
