@@ -264,21 +264,20 @@ export async function resolveStep(
 // orchestrator groups the batchable steps and delegates the shared call to a `BatchVisionResolve`
 // callback — which is `ai/vision-l3.ts`'s `resolveBatchL3`, injected by the caller so this file
 // keeps importing NOTHING from `ai/` (the extension-point invariant in the file header). The
-// callback OWNS the per-target fallback: it returns one `StepExecution` per input step, in order,
-// resolving any target the batch could not cleanly answer via its own single-target vision call.
+// callback returns results in step order and stops at the first step it could not confirm.
 
 /**
  * The batch-vision resolver the orchestrator delegates to. Injected by the caller (bound to
  * `ai/vision-l3.ts`'s `resolveBatchL3`), so the ladder never imports `ai/`. Contract: returns
- * exactly one `StepExecution` per input step, in the SAME order; a malformed/partial batch answer
- * is recovered per-target INSIDE the callback (never surfaced as a whole-batch failure).
+ * `StepExecution`s in the SAME order as the steps. A shorter list means the batch stopped early and
+ * the remaining steps were not dispatched.
  */
 export type BatchVisionResolve = (steps: Step[], ctx: ResolveContext) => Promise<StepExecution[]>;
 
 /**
  * Resolve a group of same-page steps through a SINGLE batched vision call, returning one
- * `LadderResult` per input step (same order). Each result carries a single `L3` attempt (the tier
- * the batch resolved at) so the runner emits `resolution_attempt` events exactly as for a
+ * `LadderResult` per attempted step (same order; fewer than `steps` when the batch stopped early).
+ * Each result carries a single `L3` attempt (the tier the batch resolved at) so the runner emits `resolution_attempt` events exactly as for a
  * single-target L3, plus — when the batched L3 escalated AND an `classifyL4` hook exists — an L4
  * advisor attempt per still-failing target (mirroring `resolveStep`'s L3→L4 fall-through).
  *
@@ -298,14 +297,9 @@ export async function resolveVisionBatch(
   const dt = now() - t0;
 
   const results: LadderResult[] = [];
-  for (let i = 0; i < steps.length; i++) {
-    const step = steps[i]!;
-    const l3 = execs[i] ?? {
-      ok: false,
-      tier: "L3" as const,
-      escalate: true,
-      error: "vision batch returned no result for this target",
-    };
+  for (const [i, step] of steps.entries()) {
+    const l3 = execs[i];
+    if (!l3) break; // the batch stopped early; this step and the rest were not sent
     const attempts: ResolutionAttempt[] = [attemptOf(l3, dt)];
 
     // L3 escalated → climb to the advisor exactly like `resolveStep`'s tail (if wired).

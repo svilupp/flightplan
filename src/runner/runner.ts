@@ -1751,8 +1751,10 @@ function restoreState(state: RunState, snap: StateSnapshot): void {
 function isVisionBatchable(step: Step): step is Step & { tier_hint: "vision" } {
   // The `&&` chain: a hinted targeting verb, AND — to keep a group to pure targeting actions on ONE
   // unchanged page (the batch resolver's single up-front screenshot + snapshot precondition) — a
-  // step WITHOUT per-step assertions (whose before/after must bracket ITS own action) and WITHOUT an
-  // `on_fail` (whose jump needs per-step dispatch). Such steps fall to the single-step path instead.
+  // step WITHOUT per-step assertions, captures or a dialog policy (which must bracket ITS own action)
+  // and WITHOUT an `on_fail` (whose jump needs per-step dispatch). An `at_most_once` step always
+  // resolves on its own turn, and so does a step with a runtime capture or other unresolved text,
+  // because the batch reads the flow's raw steps. Such steps fall to the single-step path instead.
   return (
     LADDER_VERBS.has(step.do) &&
     "tier_hint" in step &&
@@ -1760,6 +1762,10 @@ function isVisionBatchable(step: Step): step is Step & { tier_hint: "vision" } {
     !("resolve" in step && step.resolve === "ai") &&
     !("assert" in step && step.assert && step.assert.length > 0) &&
     !("on_fail" in step && step.on_fail) &&
+    capturesForStep(step).length === 0 &&
+    step.dialog === undefined &&
+    step.effect !== "at_most_once" &&
+    !JSON.stringify(restoreInputLiterals(step)).includes("${") &&
     popupForStep(step) === undefined
   );
 }
@@ -1935,7 +1941,8 @@ async function executeSteps(
       services.activeSpan.current = services.runSpan;
     };
 
-    let performedAction: StepActionOutcome | undefined;
+    // A batched step has already acted. Keep that evidence if anything fails before it is consumed.
+    let performedAction: StepActionOutcome | undefined = batchResults.get(step.id)?.execution;
     let stepRecorded = false;
     const write = isWrite(step);
     try {
@@ -2010,15 +2017,19 @@ async function executeSteps(
         // never populates the cache → the normal per-step path runs unchanged. Kept inside this
         // `try` so a `BudgetExceededError` from the shared screenshot/vision call maps to
         // `inconclusive` via the same handler as a single-step AI call.
+        // The batch acts on its whole group now, so it must not include steps past `max_steps`.
+        const groupLen = Math.min(
+          visionBatchRunLength(steps, cursor),
+          (maxSteps ?? Infinity) - stepsAttempted + 1,
+        );
         if (
           !isGuardedDriver(driver) &&
           driver.currentFrame() === null &&
+          !services.record && // a frame must show the page before the next action
           runtime?.hooks.resolveBatchL3 &&
           !batchResults.has(step.id) &&
-          isVisionBatchable(step) &&
-          visionBatchRunLength(steps, cursor) >= 2
+          groupLen >= 2
         ) {
-          const groupLen = visionBatchRunLength(steps, cursor);
           const group = steps.slice(cursor, cursor + groupLen);
           const ctx: ResolveContext = { driver, now: () => clock.now() };
           ctx.sleep = (ms) => clock.sleep(ms);
@@ -2033,6 +2044,7 @@ async function executeSteps(
           const groupResults = await resolveVisionBatch(group, ctx, (s, c) =>
             activeRuntime.hooks.resolveBatchL3!(s, c),
           );
+          // A stopped batch returns fewer results; each remaining step resolves on its own turn.
           group.forEach((g, i) => {
             const r = groupResults[i];
             if (r) batchResults.set(g.id, r);
@@ -2378,7 +2390,8 @@ async function executeSteps(
         stepOk &&
         runtime?.planner &&
         services.plan.enabled &&
-        isPathMutatingStep(step)
+        isPathMutatingStep(step) &&
+        !batchResults.has(steps[cursor + 1]?.id ?? "") // the batch already acted on the next step
       ) {
         const spliced = await maybeRepairPath(
           steps,

@@ -285,18 +285,18 @@ export function buildBatchVisionPrompt(targets: BatchTarget[]): string {
 /**
  * Resolve ≥2 same-page vision targets with ONE screenshot + ONE vision call (PLAN_v003 §4 v003-3).
  *
- * Returns per-step `StepExecution`s in the SAME ORDER as `steps`. Behaviour:
+ * Returns `StepExecution`s in the SAME ORDER as `steps`. The list is SHORTER than `steps` when the
+ * batch stopped early; steps without a result were not dispatched. Behaviour:
  *  - A single step degrades to {@link resolveL3} (nothing to batch).
  *  - Otherwise: take ONE screenshot, gather each target's candidates from the unchanged page, send
  *    ONE keyed multi-target prompt, and STRICT-JSON parse the response.
- *  - Each parsed, key-matched pick is applied via the shared {@link actOnVisionDecision} spine.
- *  - PER-TARGET FALLBACK: any target the batch did not cleanly answer (the call threw, the response
- *    was malformed, or that key was missing/duplicated) is resolved by an individual {@link resolveL3}
- *    call — so a partial/garbage batch answer degrades gracefully and never breaks the run.
+ *  - The first target uses its key-matched pick, or falls back to an individual {@link resolveL3}
+ *    call when the batch did not cleanly answer it.
+ *  - Each later target acts only while every earlier action is confirmed and its own pick is valid
+ *    and still current. Otherwise the batch stops there.
  *
- * Budget: the batch consumes ONE screenshot unit + ONE model call for the shared call; each
- * fall-back target then consumes its own screenshot + model call via `resolveL3` (identical to
- * never having batched it).
+ * Budget: the batch consumes ONE screenshot unit + ONE model call for the shared call; a first-target
+ * fallback consumes its own screenshot + model call. No model call follows a browser action.
  */
 export async function resolveBatchL3(
   rt: VisionRuntime,
@@ -352,21 +352,65 @@ export async function resolveBatchL3(
     byKey = indexByKey(decision.output.picks);
   } catch (err) {
     if (isBudgetExceeded(err)) throw err;
-    byKey = undefined; // malformed / failed batch → per-target fallback for ALL targets.
+    byKey = undefined; // malformed / failed batch → no target has a usable batch pick.
   }
 
-  // Apply each target's key-matched pick; per-target fallback for any key the batch did not answer.
-  const results: StepExecution[] = [];
-  for (const t of targets) {
-    const pick = byKey?.get(t.key);
-    if (pick) {
-      results.push(await actOnVisionDecision(t.step, ctx, t.gathered, pick));
-    } else {
-      // Missing/duplicated/unparseable for this key → resolve it on its own (single-call-per-target).
-      results.push(await resolveL3(rt, t.step, syntheticPrior(), ctx));
+  // Act in step order. The first target may use its own vision call. A later target acts only on a
+  // confident batch pick that is still current. Otherwise the batch stops, and the caller resolves
+  // that step on its own turn, after the earlier results have been recorded.
+  const [first, ...later] = targets;
+  const firstPick = byKey?.get(first!.key);
+  const results = [
+    firstPick
+      ? await actOnVisionDecision(first!.step, ctx, first!.gathered, firstPick)
+      : await resolveL3(rt, first!.step, syntheticPrior(), ctx),
+  ];
+  for (const target of later) {
+    if (!results.at(-1)!.ok) break;
+    const pick = byKey?.get(target.key);
+    if (!pick) break;
+    const fresh = await gatherCandidates(target.step, ctx, { maxResults: 12 }).catch(
+      () => undefined,
+    );
+    if (!fresh || !pickStillCurrent(target.gathered, fresh, pick.index)) break;
+    let result: StepExecution;
+    try {
+      result = await actOnVisionDecision(target.step, ctx, fresh, pick);
+    } catch (err) {
+      // The input may have been sent. Report that here so the earlier results are not lost.
+      result = {
+        ok: false,
+        tier: "L3",
+        escalate: false,
+        dispatchState: "uncertain",
+        retrySafe: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
+    // A rejected pick was never tried, so the step resolves again on its own turn. A failed try is
+    // final here: `escalate: false` keeps the advisor's model call out of the batch.
+    if (result.escalate && result.attempts === undefined) break;
+    results.push({ ...result, escalate: false });
   }
   return results;
+}
+
+/** True when the picked element is still the same control on the same page. */
+function pickStillCurrent(
+  before: GatheredCandidates,
+  fresh: GatheredCandidates,
+  index: number | undefined,
+): boolean {
+  if (index === undefined) return false;
+  const picked = before.ranked[index];
+  const now = fresh.ranked[index];
+  return (
+    picked?.ref !== undefined &&
+    picked.ref === now?.ref &&
+    picked.role === now.role &&
+    picked.name === now.name &&
+    before.signatureBasis.url === fresh.signatureBasis.url
+  );
 }
 
 /** A synthetic, non-recorded prior for a direct L3 entry (L3 resolves from its own fresh screenshot). */

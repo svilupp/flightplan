@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   MockDriver,
+  makeFailureBatch,
   makeInteractiveElement,
   makeRankedCandidate,
   makeSnapshot,
@@ -136,6 +137,16 @@ test("batch maps each step independently and keeps run budgets", async () => {
   });
   expect(results.map((r) => r.ok)).toEqual([true, true]);
   expect(f.counts()).toEqual({ dispatches: 2, captures: 1, calls: 2 });
+});
+test("batch stops after an uncertain click", async () => {
+  const f = fixture();
+  f.driver.setBatchResult(makeFailureBatch("timeout", { dispatchState: "uncertain" }));
+  const results = await f.rt.hooks.resolveBatchL3!([step, { ...step, id: "visual2" }], {
+    driver: f.driver,
+    now: Date.now,
+  });
+  expect(results).toMatchObject([{ ok: false, dispatchState: "uncertain" }]);
+  expect(f.counts()).toEqual({ dispatches: 1, captures: 1, calls: 1 });
 });
 
 test("hung visual capture expires and late evidence cannot upload or dispatch", async () => {

@@ -203,16 +203,18 @@ export function createAiRuntime(deps: AiRuntimeDeps): AiRuntime {
     hooks.resolveBatchL3 = async (steps, ctx) => {
       const results = [];
       const shared = {};
-      for (const step of steps)
-        results.push(
-          await resolveJevVision(
-            jev,
-            step,
-            { ok: false, tier: "L2", candidates: [], escalate: true },
-            ctx,
-            shared,
-          ),
+      for (const step of steps) {
+        const result = await resolveJevVision(
+          jev,
+          step,
+          { ok: false, tier: "L2", candidates: [], escalate: true },
+          ctx,
+          shared,
         );
+        results.push(result);
+        // Later steps resolve on their own turn, if the run gets there.
+        if (!result.ok) break;
+      }
       return results;
     };
   }

@@ -320,8 +320,8 @@ export interface AiHooksImpl {
   classifyL4?(step: Step, prior: StepExecution, ctx: ResolveContext): Promise<StepExecution>;
   /**
    * L3 vision BATCH (PLAN_v003 §4 v003-3): resolve ≥2 same-page vision targets from ONE screenshot
-   * + ONE vision call, returning one `StepExecution` per input step (same order) with per-target
-   * fallback to a single {@link resolveL3} inside the callback. Bound to `vision-l3.ts`'s
+   * + ONE vision call, returning results in step order and stopping at the first step
+   * it could not confirm. Bound to `vision-l3.ts`'s
    * `resolveBatchL3`, this is the `BatchVisionResolve` the runner injects into `resolveVisionBatch`
    * so the ladder keeps importing NOTHING from `ai/`. Absent for a JEV-only runtime.
    */
