@@ -435,6 +435,7 @@ ${(index === 0 ? options.first : options.second) ?? ""}`,
     record?: boolean;
     /** Give the second step a recorded recipe whose page signature no longer matches. */
     staleLock?: boolean;
+    onRuntime?: (runtime: ReturnType<AiRuntimeFactory>) => void;
   }) {
     const toml = options.toml ?? flow();
     const { flowPath, outDir } = await writeFlow(toml);
@@ -471,7 +472,11 @@ ${(index === 0 ? options.first : options.second) ?? ""}`,
     if (options.record) config.browser = { ...config.browser, record: true };
     const result = await runFlow(
       optsFor(flowPath, outDir, d, config, {
-        aiRuntimeFactory: aiFactory(fn),
+        aiRuntimeFactory: (deps) => {
+          const runtime = aiFactory(fn)(deps);
+          options.onRuntime?.(runtime);
+          return runtime;
+        },
       }),
     );
     return { result, d, clicked, aiCalls: await readAiCalls(result.runDir) };
@@ -647,24 +652,80 @@ ${(index === 0 ? options.first : options.second) ?? ""}`,
     ]);
   });
 
-  test("a driver error that quotes a secret is redacted in the run files", async () => {
-    const { result } = await runTwo({
-      toml: flow({
-        first: "secret = true",
-      }).replace(
-        'do = "click"\ntarget = "bin icon"',
-        'do = "fill"\nvalue = "hunter2-secret"\ntarget = "bin icon"',
-      ),
-      click: () => {
-        throw new Error("could not type hunter2-secret");
+  test("a custom batch resolver cannot act twice on steps that share an id", async () => {
+    const asked: string[][] = [];
+    const { result, clicked } = await runTwo({
+      toml: flow()
+        .replace("[[steps]]", '[inputs.name]\ntype = "string"\ndefault = "trash"\n\n[[steps]]')
+        .replace('id = "edit"', 'id = "${inputs.name}"'),
+      responses: [single],
+      onRuntime: (runtime) => {
+        runtime.hooks.resolveBatchL3 = async (steps) => {
+          asked.push(steps.map((step) => step.id));
+          return [];
+        };
       },
     });
-    const files = await Promise.all(
-      ["run.jsonl", "summary.json"].map((name) => readFile(join(result.runDir, name), "utf8")),
-    );
-    expect(files[1]).toContain("could not type");
-    expect(files.join()).not.toContain("hunter2-secret");
+    expect(asked).toEqual([]);
+    expect(clicked).toHaveLength(2);
+    expect(result.summary.steps).toHaveLength(2);
   });
+
+  const secretFill = flow({ first: "secret = true" }).replace(
+    'do = "click"\ntarget = "bin icon"',
+    'do = "fill"\nvalue = "hunter2-secret"\ntarget = "bin icon"',
+  );
+  const quoteSecret = (): never => {
+    throw new Error("could not type hunter2-secret");
+  };
+  for (const [name, options] of [
+    ["a batched step", { toml: secretFill, click: quoteSecret }],
+    [
+      "a step the batch left to a single vision call",
+      {
+        toml: secretFill,
+        click: quoteSecret,
+        responses: [{ output: { picks: [] } }, single],
+      },
+    ],
+    [
+      "a retry reason",
+      {
+        toml: secretFill,
+        click: () =>
+          makeFailureBatch("timeout", {
+            dispatchState: "uncertain",
+            retrySafe: false,
+            retryReason: "could not type hunter2-secret",
+          }),
+      },
+    ],
+    [
+      "a later step that never got its turn",
+      {
+        toml: `${flow()}\n[[steps]]\nid = "again"\ndo = "fill"\nvalue = "hunter2-secret"\nsecret = true\ntarget = "pencil icon"\ntier_hint = "vision"\neffect = "idempotent"\n`,
+        responses: [{ output: { picks: ["trash", "edit", "again"].map(pick) } }],
+        click: (d: MockDriver, index: number) => {
+          if (index < 2) return makeSuccessBatch(`ref:e${index + 1}`);
+          d.setDialogPolicy = () => {
+            throw new Error("browser lost");
+          };
+          return quoteSecret();
+        },
+      },
+    ],
+  ] as const) {
+    test(`a driver error that quotes a secret is redacted: ${name}`, async () => {
+      const { result } = await runTwo(options as unknown as Parameters<typeof runTwo>[0]);
+      const files = await Promise.all(
+        ["run.jsonl", "trace.jsonl", "summary.json"].map((file) =>
+          readFile(join(result.runDir, file), "utf8"),
+        ),
+      );
+      expect(files.join()).toContain("could not type");
+      expect(files.join()).not.toContain("hunter2-secret");
+    });
+  }
 
   test("a browser lost after three clicks still reports the third click", async () => {
     const toml = `${flow()}\n[[steps]]\nid = "again"\ndo = "click"\ntarget = "pencil icon"\ntier_hint = "vision"\neffect = "idempotent"\n`;

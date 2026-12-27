@@ -289,6 +289,8 @@ export class LockSession {
   private async keepOtherChanges({ path, lock, changed }: TrackedLock): Promise<void> {
     const disk = await loadLockFile(path, undefined, this.now, this.fs);
     if (disk.source_hash !== lock.source_hash) return;
+    // Only the root lock records extraction maps in this session, so the saved ones are newer.
+    if (disk.extractions) lock.extractions = disk.extractions;
     for (const target of disk.targets) if (!changed?.has(target.step)) upsertTarget(lock, target);
   }
 

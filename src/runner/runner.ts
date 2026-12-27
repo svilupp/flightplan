@@ -547,6 +547,22 @@ function attemptOutcome(ok: boolean, escalated: boolean): string {
   return "unresolved";
 }
 
+/** Redact an action result's text before it reaches any artifact. Ids stay intact for correlation. */
+function redactActionDetail(
+  detail: LadderResult["execution"] | LadderResult["attempts"][number],
+  redactor: Redactor,
+): void {
+  if (!redactor.enabled) return;
+  for (const key of ["error", "retryReason", "receipt", "attempts", "matchedConditions"] as const) {
+    const value = (detail as Partial<Record<typeof key, unknown>>)[key];
+    if (value === undefined) continue;
+    const text = JSON.stringify(value, (name, part: unknown) =>
+      typeof part === "string" && !name.endsWith("Id") ? redactor.redactText(part) : part,
+    );
+    Object.assign(detail, { [key]: JSON.parse(text) as unknown });
+  }
+}
+
 /**
  * Emit a `browser_action` (the coupled act) + one `resolution_attempt` per ladder tier tried.
  * Returns nothing — pure side-effect on the trace writer.
@@ -1551,6 +1567,8 @@ async function performStepAction(
       let result: LadderResult;
       const resolve = async (): Promise<LadderResult> => {
         const resolved = hooks.preResolved ?? (await ladder.resolveStep(step, ctx));
+        for (const detail of [resolved.execution, ...resolved.attempts])
+          redactActionDetail(detail, services.redactor);
         hooks.recordAction(resolved.execution);
         return resolved;
       };
@@ -1779,8 +1797,13 @@ function isVisionBatchable(step: Step): step is Step & { tier_hint: "vision" } {
  * Returns 0 when the step at `start` is not batchable.
  */
 function visionBatchRunLength(steps: Step[], start: number): number {
+  // Results are kept by step id, and input values can make ids equal, so a repeat ends the run.
+  const ids = new Set<string>();
   let end = start;
-  while (end < steps.length && isVisionBatchable(steps[end]!)) end += 1;
+  while (end < steps.length && isVisionBatchable(steps[end]!) && !ids.has(steps[end]!.id)) {
+    ids.add(steps[end]!.id);
+    end += 1;
+  }
   return end - start;
 }
 
@@ -1803,17 +1826,9 @@ async function executeSteps(...args: ExecuteStepsArgs): Promise<void> {
   } finally {
     // The run stopped before these steps' turns, but the batch had already acted on them.
     for (const { step, execution } of batchResults.values()) {
-      if (mayHaveDispatched(execution.dispatchState))
-        recordStepSummary(
-          state,
-          step,
-          execution.ok,
-          "L3",
-          execution.error && services.redactor.redactText(execution.error),
-          false,
-          0,
-          execution,
-        );
+      if (!mayHaveDispatched(execution.dispatchState)) continue;
+      redactActionDetail(execution, services.redactor);
+      recordStepSummary(state, step, execution.ok, "L3", execution.error, false, 0, execution);
     }
   }
 }
@@ -2131,7 +2146,9 @@ async function runStepLoop(
         if (err instanceof RunInterruptedError) throw err;
         if (write && mayHaveDispatched(performedAction?.dispatchState)) throw err;
         // Any other driver/ladder throw is an INFRA error → abort the run with verdict `error`.
-        const detail = err instanceof Error ? err.message : String(err);
+        const detail = services.redactor.redactText(
+          err instanceof Error ? err.message : String(err),
+        );
         const unsupportedOptions =
           err instanceof OwnerActionError && err.reason === "action_options_unsupported";
         action = {
@@ -3424,7 +3441,8 @@ async function runFlowImpl(
     if (err && typeof err === "object" && "providerCleanup" in err) cleanupFailure = err;
     // connect() or a fatal harness error → verdict `error` (not a flow `failed`).
     const detail = err instanceof Error ? err.message : String(err);
-    if (!state.inconclusiveReason) state.runError ??= `connect/harness error: ${detail}`;
+    if (!state.inconclusiveReason)
+      state.runError ??= redactor.redactText(`connect/harness error: ${detail}`);
   } finally {
     // Ordinary flow failure still needs its hook. Cancellation fences new hook mutations;
     // RunControl owns bounded driver cleanup on that path.

@@ -83,6 +83,10 @@ describe("visible", () => {
     expect((await visible(".NET-core", o)).pass).toBe(false);
     // Absence needs an explicit prefix, so a bare name can never pass by accident.
     await expect(hidden(".NET downloads", o)).rejects.toThrow("explicit selector");
+    for (const unclear of [".NET > .paid", ".NET .paid", ".NET-based courses"]) {
+      await expect(visible(unclear, o)).rejects.toThrow("looks like CSS");
+      await expect(hidden(unclear, o)).rejects.toThrow("looks like CSS");
+    }
   });
 
   test("passes when a matching interactive element is present", async () => {

@@ -189,9 +189,20 @@ test("a heal in an imported lock keeps what a setup hook wrote to the same file"
     match: { url_glob: url, sig: "s" },
     strategies: [{ kind: "testid" as const, selector: "[data-testid='new']", greens: 1 }],
   };
+  const extractions = [
+    {
+      step: "read",
+      schema_hash: "h",
+      url,
+      frame: "",
+      signature: "s",
+      fields: { total: "css:#total" },
+    },
+  ];
   const saved = await f.run(false, async () => {
     const lock = parseLockFile(await f.read("billing"), "billing");
     lock.targets.push(other);
+    lock.extractions = extractions;
     await fs.writeTextFile("/billing.lock.toml", serializeLock(lock));
   });
   expect(saved.verdict).toBe("passed");
@@ -200,4 +211,5 @@ test("a heal in an imported lock keeps what a setup hook wrote to the same file"
     ["other", "[data-testid='new']"],
     ["save", "role:button:=Save"],
   ]);
+  expect(lock.extractions).toEqual(extractions);
 });
