@@ -4,6 +4,8 @@
 
 - Require browser-pilot `^0.11.0`.
 - Retry snapshot navigation conflicts for up to 3 seconds. Assertions wait for a stable observation within their own deadline.
+- Keep iframe assertions in the selected document. Restore that frame after a main-document read or iframe navigation, and fail before input if it was replaced.
+- Allow up to 3 seconds for cleanup after a run is interrupted.
 
 ## [0.7.0] - 2026-12-15
 

@@ -70,7 +70,7 @@ import type { AssertionResult, ConditionOpts } from "./types.ts";
 /** What a single evaluation attempt yields: pass/fail + a per-attempt message. */
 interface Probe {
   pass: boolean;
-  unknown?: boolean;
+  outcome?: "unknown";
   /** Observed-state message, recomputed each poll; surfaced on timeout. */
   message: string;
 }
@@ -88,7 +88,7 @@ function makeSnapshotSource(driver: ConditionOpts["driver"]): SnapshotSource {
   let cached: Promise<PageSnapshot> | undefined;
   return () => {
     // Each poll owns one observation, including when the caller uses a zero timeout.
-    cached ??= driver.snapshot({ retryTimeoutMs: 0 });
+    cached ??= driver.snapshot({ scope: "current", retryTimeoutMs: 0 });
     return cached;
   };
 }
@@ -120,7 +120,7 @@ async function poll(
       return await probe(makeSnapshotSource(driver));
     } catch (error) {
       if (!isSnapshotConflict(error)) throw error;
-      return { pass: false, unknown: true, message: "page changed during observation" };
+      return { pass: false, outcome: "unknown", message: "page changed during observation" };
     }
   };
 
@@ -130,6 +130,7 @@ async function poll(
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired: Probe = {
       pass: false,
+      outcome: "unknown",
       message: `assertion probe exceeded ${timeoutMs}ms deadline`,
     };
     try {
@@ -178,7 +179,7 @@ async function poll(
     return {
       type,
       pass,
-      ...(last.unknown ? { outcome: "unknown" } : {}),
+      ...(last.outcome ? { outcome: last.outcome } : {}),
       message: pass ? last.message : `${last.message} (timed out after ${timeoutMs}ms)`,
       durationMs: clock.now() - start,
       when: "after", // overwritten by the engine with the resolved phase
@@ -401,9 +402,13 @@ async function resolveTargetState(
       .join(" ");
   }
   // `value` mirrors the current `value` evaluator: the first matching element's value (or null).
-  const first = els[0];
-  const attrs = first?.attributes;
-  const selected = attrs?.["aria-selected"] === "true";
+  const element = els[0];
+  const node = opts.driver.currentFrame() !== null ? nodes[0] : undefined;
+  const first = element ?? node;
+  const attr = element?.attributes?.["aria-selected"];
+  const axSelected = node?.properties?.selected;
+  const selected =
+    attr !== undefined ? attr === "true" : typeof axSelected === "boolean" ? axSelected : undefined;
   return {
     present,
     visible: present,
@@ -412,7 +417,7 @@ async function resolveTargetState(
     value: first?.value ?? null,
     ...(first?.checked !== undefined ? { checked: first.checked } : {}),
     ...(first?.disabled !== undefined ? { disabled: first.disabled } : {}),
-    ...(first && attrs?.["aria-selected"] !== undefined ? { selected } : {}),
+    ...(selected !== undefined ? { selected } : {}),
   };
 }
 

@@ -1,5 +1,11 @@
 const SNAPSHOT_RETRY_MS = 3000;
 
+export function snapshotConflict(): Error {
+  return Object.assign(new Error("The document changed during capture"), {
+    name: "SnapshotRefConflict",
+  });
+}
+
 /** Browser Pilot reports a stale read by name without exporting its error class. */
 export function isSnapshotConflict(error: unknown): boolean {
   return error instanceof Error && error.name === "SnapshotRefConflict";
@@ -8,9 +14,11 @@ export function isSnapshotConflict(error: unknown): boolean {
 /** An in-flight read can settle, but no further read starts after the retry or run deadline. */
 export async function retrySnapshotConflict<T>(
   read: () => Promise<T>,
-  timeoutMs = SNAPSHOT_RETRY_MS,
   scope?: { deadline?: number; signal: AbortSignal },
+  timeoutMs = SNAPSHOT_RETRY_MS,
 ): Promise<T> {
+  scope?.signal.throwIfAborted();
+  if (scope?.deadline !== undefined && Date.now() >= scope.deadline) throw snapshotConflict();
   const deadline = Math.min(
     Date.now() + Math.min(timeoutMs, SNAPSHOT_RETRY_MS),
     scope?.deadline ?? Infinity,
