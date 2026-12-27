@@ -40,7 +40,7 @@ It is independent of `src/` and uses only `Bun.serve` (no packages, no network c
 | 01 | wizard | `/wizard` | L0 / L1 | deterministic resolve + assertion polling |
 | 02 | async | `/async` | L1 + polling | navigation settling / implicit waits |
 | 03 | rerender | `/rerender` | L1 (+ stale-ref re-resolve) | refs ephemeral; own re-resolution |
-| 04 | overlays | `/overlays` | L1 + auto-repair (covered) | `coveringElement` dismiss-then-retry |
+| 04 | overlays | `/overlays` | L1 | explicit consent dismissal before ordering |
 | 05 | contexts | `/contexts` | L1 | same-origin frame switching + open shadow-DOM traversal |
 | 06 | gauntlet | `/gauntlet` | **L2** | model disambiguation of identical controls |
 | 07 | drift | `/drift?variant=a\|b\|c` | a:L0/L1 · b:**L1 heal** · c:**L2** | staleness → L1 heal; hard drift → model |
@@ -105,11 +105,11 @@ any cached `ref:eN`. The action button exists **only** in the re-rendered tree.
 `rerender-generation` text `generation: 2` (proves the replacement happened — it was
 `generation: 1` before).
 
-### 04 · `/overlays` — L1 + auto-repair (covered)
+### 04 · `/overlays` — L1 with an explicit dismiss step
 
-The real CTA is physically covered by a full-viewport cookie/consent overlay on load.
-browser-pilot reports `failureReason="covered"` + `coveringElement`; Flightplan's auto-repair
-dismisses the overlay then retries — no model needed.
+The cookie consent overlay covers the order button on load. The flow clicks
+“Accept cookies” first. A click on a covered target waits within `action_ms`
+and reports the cover if it persists.
 
 | Step | Action | Target | Effect |
 |------|--------|--------|--------|
@@ -166,7 +166,8 @@ authored against **variant a** (`data-testid="create-order"`).
 | `b` | testid renamed → `create-order-v2`; role+name "Create order" **unchanged** | **L1 heals** to role_name (still deterministic) |
 | `c` | testid removed; text → synonym "Submit order"; decoys "Cancel order"/"Save order" present | **L2** maps intent → "Submit order" |
 
-**Canonical interaction (all variants):** resolve+click the primary create-order CTA.
+**Canonical interaction (all variants):** click the Create order control. Variant c needs AI
+to recognize its new name.
 
 **Expected end-state (all variants):** `result` visible, text `Order created`. The assertion
 is variant-independent — only the resolving **tier** (and whether a heal is reported) differs.

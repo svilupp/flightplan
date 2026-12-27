@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- Deterministic targeting requires a unique control name or an explicit selector. Descriptions such as “the big green button” need a control name, a selector, or AI.
+- Lock replay checks the resolved target and confirmed selectors before input. Old AI choices whose names differ from the target re-resolve once. Frozen runs need a relearned lock.
+- Flightplan waits for transient covers within `action_ms`. Put an explicit dismissal step in flows that need one.
+- An uncertain write needs an observed postcondition change to pass. If the browser disappears after dispatch, Flightplan retains the step and its dispatch state.
+
 ## [0.7.0] - 2026-12-15
 
 - Keep section labels available to child controls when a browser-pilot snapshot

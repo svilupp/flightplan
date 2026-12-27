@@ -231,9 +231,9 @@
 <table>
 <thead><tr><th>Tier</th><th>Technique</th><th>Cost</th><th>Where</th></tr></thead>
 <tbody>
-<tr><td><strong>L0</strong></td><td>Locked-recipe cache replay. Two-gate trust: <code>urlGlobMatches</code> + <code>signatureMatches</code>.</td><td>0 AI, near-instant</td><td><span class="fileref">src/ladder/l0.ts:107</span></td></tr>
-<tr><td><strong>L1</strong></td><td>Deterministic DOM strategy race via driver-native <code>resolveAll</code>; resolution + action coupled through <code>driver.batch</code>.</td><td>Free (no AI)</td><td><span class="fileref">src/ladder/l1.ts:310</span></td></tr>
-<tr><td><strong>Auto-repair</strong></td><td>Model-free recovery on failure reason (covered → dismiss overlay; disabled → wait; missing → re-resolve), then re-run L1.</td><td>Free</td><td><code>attemptRepair</code> <span class="fileref">repair.ts:194</span></td></tr>
+<tr><td><strong>L0</strong></td><td>Locked-recipe replay checks the bound target, the page, and confirmed selectors before input.</td><td>0 AI, near-instant</td><td><span class="fileref">src/ladder/l0.ts:107</span></td></tr>
+<tr><td><strong>L1</strong></td><td>Deterministic matching of an authored selector or a unique full name, label, or test ID.</td><td>Free (no AI)</td><td><span class="fileref">src/ladder/l1.ts:310</span></td></tr>
+<tr><td><strong>Auto-repair</strong></td><td>Wait for transient covers or disabled controls and re-resolve the target. A persistent cover requires an explicit dismiss step.</td><td>Free</td><td><code>attemptRepair</code> <span class="fileref">repair.ts:194</span></td></tr>
 <tr><td><strong>L2</strong></td><td>Text-AI resolver. Fresh snapshot, native rank, index-numbered packet (role + name + score + ancestor context, <em>no raw selectors</em>).</td><td>resolver model</td><td><span class="fileref">src/ai/resolver-l2.ts:76</span></td></tr>
 <tr><td><strong>L3</strong></td><td>Vision AI. Consumes a <code>max_screenshots</code> unit; JPEG quality 60 data URL; multimodal.</td><td>vision model + screenshot</td><td><span class="fileref">src/ai/vision-l3.ts:127</span></td></tr>
 <tr><td><strong>L4</strong></td><td>Advisor classifier. Text-only classify → <code>AdvisoryVerdict</code> (<code>heal|bug|flake|intent_changed</code>). <code>ok:false, escalate:false</code>.</td><td>advisor model</td><td><span class="fileref">src/ai/advisor-l4.ts:77</span></td></tr>
@@ -245,10 +245,10 @@
 <p>Normal path: L1 → L2 → L3 → L4. The AI climb is bounded to 3 hops <span class="fileref">:198</span>. <code>tier_hint="vision"</code> skips L2 (<code>nextAiHook</code> <span class="fileref">:84</span>); <code>--start-tier l3</code> skips L0 and L1 <span class="fileref">:118</span>. On a clean L0 miss, L1 reuses the shared snapshot; after an L0 replay-then-fail, L1 takes a <em>fresh</em> snapshot <span class="fileref">:169</span>.</p>
 
 <h4>L0 detail</h4>
-<p>Trust requires both <code>urlGlobMatches</code> and <code>signatureMatches(cached.sig, current, mode)</code> where mode = <code>ctx.cache?.signature ?? "full"</code>. <code>buildReplayPlan</code> <span class="fileref">l0.ts:334</span> produces one of: <strong>ANCHORED</strong> (primary uniquely resolves → lead + same-element fallbacks), <strong>COMPOUND</strong> (precise CSS primary alone), or <strong>DRIFT-HEAL</strong> (race the portfolio). On a signature MISS, if the primary selector still resolves, L0 replays anyway and marks <code>revalidated=true</code> (<code>l0_revalidated</code> note) — so even <code>--frozen</code> can pass a stale signature when the selector still resolves. An actionability gate (<code>classifyReplaySelector</code> <span class="fileref">:501</span>) demotes selectors that match &gt;1 element or resolve to a disabled control, and a safety net <span class="fileref">:226</span> rejects replay acting on a known-different element.</p>
+<p>L0 checks the current bound target and URL before replaying positive-green selectors. A signature change can still permit replay if a confirmed selector identifies the same target. An authored selector, a matching control name, confirmed role/name evidence for a stable test ID, or a recorded AI choice can authorize input.</p>
 
 <h4>L1 detail</h4>
-<p>One snapshot, a pre-action signature basis, ranking via <code>driver.resolveAll(intent, {snapshot, action, minConfidence:0})</code>. The ordered strategy array is author hints + the ladder (<code>buildStrategyArray</code>), acted on via <code>driver.batch</code>; the winner and a durable (non-<code>ref:eN</code>) selector are learned from <code>selectorUsed</code>. Iframe guard <span class="fileref">:393</span>: a plain-CSS hint matching 0 elements is probed via <code>locateSelectorFrame</code>; if iframe-bound it fails hard with <code>escalate:false</code>. Escalation requires <code>succeeded &amp;&amp; !ambiguous</code>; ambiguity uses <code>isAmbiguous(ranked,{gap:0.1})</code> unless the winner is a testid. Minimum score 0.4.</p>
+<p>L1 uses one snapshot. An authored selector can identify the target directly. The natural-language fallback checks the full accessible name, label, or test ID and requires a unique match. Driver ranking supplies context for AI. A CSS hint that exists only in an unentered iframe fails before input.</p>
 
 <h4>Strategy ladder</h4>
 <p>After <code>switch_frame</code> enters a same-origin iframe, the current frame is allowed and subsequent in-frame targets resolve successfully. A direct target inside an unentered same-origin iframe still fails fast through the L1 iframe guard instead of acting on a look-alike parent.</p>
@@ -415,10 +415,10 @@ count    = 5</code></pre>
 <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
 <tbody>
 <tr><td><code>step</code></td><td>Unique key (the step id).</td></tr>
-<tr><td><code>target</code></td><td>The natural-language intent string.</td></tr>
+<tr><td><code>target</code></td><td>The resolved target description. For a locator list, new locks include a digest of all bound locators.</td></tr>
 <tr><td><code>kind?</code></td><td><code>"ai_pick"</code> for picker targets.</td></tr>
 <tr><td><code>match</code></td><td><code>{url_glob, sig}</code>. <code>url_glob</code> is an anchored glob (only <code>*</code>). <code>sig</code> is the composite <code>text:&lt;url&gt;|&lt;texthash&gt;;struct:&lt;urlPath&gt;|&lt;structhash&gt;</code>.</td></tr>
-<tr><td><code>strategies?</code></td><td><code>StrategyEntry[]</code> <span class="fileref">:82</span>: <code>{kind, selector, greens, last_ok?, last_drift?}</code>. Ranked by recency-weighted score; top = winner. Selectors are always re-resolvable — <strong>never</strong> <code>ref:eN</code>.</td></tr>
+<tr><td><code>strategies?</code></td><td><code>StrategyEntry[]</code> <span class="fileref">:82</span> stores <code>{kind, selector, greens, last_ok?, last_drift?, ai_chosen?}</code>. Replay considers strategies with positive greens. New selectors must identify the acted-on element before input. <code>ai_chosen</code> is present only for confirmed selectors from an AI pick.</td></tr>
 <tr><td><code>pinned_choice?</code></td><td>For <code>ai_pick</code>: <code>{strategy, selector, green_runs?, label?}</code>.</td></tr>
 <tr><td><code>memory?</code></td><td><code>{note?, note_updated?}</code> — advisory, fed into L2/L3 prompts, TTL <code>NOTE_TTL_DAYS = 45</code>, <strong>never affects routing</strong>.</td></tr>
 <tr><td><code>last_seen?</code></td><td>ISO-8601.</td></tr>

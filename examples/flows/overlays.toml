@@ -1,11 +1,8 @@
-# Flightplan example flow — the /overlays fixture (target tier: L1 + auto-repair "covered").
+# Flightplan example flow — the /overlays fixture (target tier: L1).
 #
 # The real CTA (data-testid="overlays-cta", "Place order") loads UNDER a full-viewport cookie
-# consent overlay (data-testid="cookie-overlay"). The happy path clicks "Accept cookies" to
-# dismiss the overlay, then clicks the now-uncovered CTA. (If the CTA were clicked while still
-# covered, browser-pilot would report failureReason="covered" + coveringElement and Flightplan's
-# auto-repair would dismiss-then-retry with no model — the same end-state.) Resolution stays
-# deterministic (L1); the asserts confirm the overlay is gone and the order landed.
+# consent overlay (data-testid="cookie-overlay"). The flow explicitly clicks "Accept cookies"
+# before placing the order. The assertions confirm the overlay is gone and the order landed.
 #
 # Fixture contract: ../fixtures/README.md §04.
 
