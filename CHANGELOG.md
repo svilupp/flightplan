@@ -7,7 +7,7 @@
 - Read iframe assertions in the selected document and verify its identity after navigation or main-page reads.
 - Allow up to 3 seconds for interrupted-run cleanup.
 - Deterministic targeting requires a unique control name or an authored selector. Descriptions such as “the big green button” need a name, a selector, or AI.
-- Replay checks the bound target and confirmed selectors. Old AI choices with a different control name need to be relearned before frozen replay.
+- Replay checks the bound target and confirmed selectors. Generated name selectors use exact matching. Old AI choices with a different control name need to be relearned before frozen replay.
 - Wait within `action_ms` for transient covers. Use an explicit dismiss step when a cover requires input.
 - An uncertain write needs an observed postcondition change to pass. Flightplan retains dispatch evidence if the browser disappears after input.
 

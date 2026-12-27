@@ -94,6 +94,8 @@ function page(elements: ReturnType<typeof button>[], text = "") {
             (element) =>
               selector === `ref:${element.ref}` ||
               selector === `role:button:${element.name}` ||
+              selector === `role:button:=${element.name}` ||
+              selector === `text:=${element.name}` ||
               (element.attributes?.["data-testid"] &&
                 selector === `[data-testid='${element.attributes["data-testid"]}']`),
           )
@@ -132,6 +134,7 @@ test("F2 greens zero cannot enter the batch even when it resolves to the primary
   expect(driver.callsTo("batch")).toHaveLength(1);
   const batch = driver.callsTo("batch")[0]?.args[0] as import("../driver/index.ts").BatchStep[];
   expect(batch[0]?.selector).not.toContain("role:button:Save");
+  expect(batch[0]?.selector).not.toContain("role:button:=Save");
 });
 
 test("F2 learns only proven Save strategies and heals rename and testid loss", async () => {
@@ -145,7 +148,7 @@ test("F2 learns only proven Save strategies and heals rename and testid loss", a
   expect(lock.targets[0]?.strategies).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ selector: save, greens: 1 }),
-      expect.objectContaining({ selector: "role:button:Save", greens: 1 }),
+      expect.objectContaining({ selector: "role:button:=Save", greens: 1 }),
     ]),
   );
   expect(lockText).not.toContain("remove-all");
@@ -232,7 +235,7 @@ test("F2 does not learn a shared testid from a literal name match", async () => 
   expect(result.summary.verdict).toBe("passed");
   const lock = parseLockFile(await setup.fs.readTextFile(lockPath), lockPath);
   expect(lock.targets[0]?.strategies).toEqual(
-    expect.arrayContaining([expect.objectContaining({ selector: "role:button:Save", greens: 1 })]),
+    expect.arrayContaining([expect.objectContaining({ selector: "role:button:=Save", greens: 1 })]),
   );
   expect(lock.targets[0]?.strategies?.map(({ selector }) => selector)).not.toContain(
     "[data-testid='shared']",

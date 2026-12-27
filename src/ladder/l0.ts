@@ -12,6 +12,7 @@ import { dispatchResolved } from "./dispatch.ts";
 import { actionVerbForStep, buildBatchStep } from "./l1.ts";
 import { capturePageSignature } from "./page-signature.ts";
 import {
+  exactNamedSelector,
   parseDurableSelector,
   racePortfolio,
   resolveSelectorToElement,
@@ -406,27 +407,15 @@ function isActionable(selector: string, elements: readonly InteractiveElement[])
   return count === 1 && resolveSelectorToElement(selector, elements)?.disabled !== true;
 }
 
-/** Translate snapshot-only selectors to refs and avoid BP 0.8 substring rivals. */
+/** Resolve fingerprints to refs and replay learned names exactly. */
 function selectorForReplay(
   selector: string,
   elements: readonly InteractiveElement[],
   authored: boolean,
 ): string | undefined {
+  if (authored) return selector;
   if (/^label:/i.test(selector)) return undefined;
-  const parsed = parseDurableSelector(selector);
-  const usesRef =
-    parsed?.fingerprint !== undefined ||
-    (!authored &&
-      (parsed?.text !== undefined ||
-        (parsed?.role !== undefined &&
-          parsed.name !== undefined &&
-          elements.some(
-            (element) =>
-              element.role.toLowerCase() === parsed.role!.toLowerCase() &&
-              element.name !== parsed.name &&
-              element.name.toLowerCase().includes(parsed.name!.toLowerCase()),
-          ))));
-  if (!usesRef) return selector;
+  if (!parseDurableSelector(selector)?.fingerprint) return exactNamedSelector(selector);
   const element = resolveSelectorToElement(selector, elements);
   return element ? `ref:${element.ref}` : undefined;
 }

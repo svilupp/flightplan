@@ -248,7 +248,9 @@
 <p>L0 checks the current bound target and URL before replaying positive-green selectors. A signature change can still permit replay if a confirmed selector identifies the same target. An authored selector, a matching control name, confirmed role/name evidence for a stable test ID, or a recorded AI choice can authorize input.</p>
 
 <h4>L1 detail</h4>
-<p>L1 uses one snapshot. An authored selector can identify the target directly. The natural-language fallback checks the full accessible name, label, or test ID and requires a unique match. Driver ranking supplies context for AI. A CSS hint that exists only in an unentered iframe fails before input.</p>
+<p>L1 uses one snapshot. An authored selector can identify the target directly. The natural-language fallback checks the full accessible name, label, or test ID and requires a unique match.
+Generated names and legacy learned names use exact Browser Pilot selectors (<code>role:button:=Save</code>,
+<code>text:=Save</code>). Authored selectors keep their original matching rules. Driver ranking supplies context for AI. A CSS hint that exists only in an unentered iframe fails before input.</p>
 
 <h4>Strategy ladder</h4>
 <p>After <code>switch_frame</code> enters a same-origin iframe, the current frame is allowed and subsequent in-frame targets resolve successfully. A direct target inside an unentered same-origin iframe still fails fast through the L1 iframe guard instead of acting on a look-alike parent.</p>

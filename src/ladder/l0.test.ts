@@ -584,7 +584,7 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
     expect(firstReplaySelector(driver)).toBe("role:button[2]");
   });
 
-  test("non-regression: a GOOD unique-enabled warm hit replays with the ORIGINAL lead unchanged", async () => {
+  test("a legacy role selector replays the same named control with exact matching", async () => {
     // The winner uniquely resolves to an enabled element → the gate is a no-op (order preserved).
     const driver = validDriver();
     const recipe: CachedRecipe = {
@@ -596,6 +596,6 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
     const r = await resolveL0(step, { driver, now: () => 0, lock: hookFor(recipe) });
     expect(r.ok).toBe(true);
     expect(driver.callsTo("batch")).toHaveLength(1);
-    expect(firstReplaySelector(driver)).toBe("role:button:Create order");
+    expect(firstReplaySelector(driver)).toBe("role:button:=Create order");
   });
 });

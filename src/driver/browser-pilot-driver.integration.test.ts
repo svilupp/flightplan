@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { runAssertion } from "../assert/engine.ts";
+import { resolveStep } from "../ladder/orchestrator.ts";
+import type { CachedRecipe } from "../ladder/types.ts";
 import { BrowserPilotDriver } from "./browser-pilot-driver.ts";
 import type { Page } from "./index.ts";
 
@@ -12,6 +14,8 @@ const PAGE = `<!doctype html>
 </body></html>`;
 
 const framePages: Record<string, string> = {
+  "/save-controls": `<h1>Orders</h1><output id="ledger"></output>
+    <button id="save" onclick="document.querySelector('#ledger').textContent='saved'">Save</button>`,
   "/frame-host": `<h1>Committed</h1>
     <button id="save" onclick="this.textContent='Parent clicked'">Save</button>
     <iframe id="frame" src="/frame-child"></iframe>`,
@@ -64,6 +68,87 @@ describe("BrowserPilotDriver background automation page", () => {
     },
     30_000,
   );
+
+  for (const selector of [undefined, 'role:button:"Save"', 'text:"Save"'] as const) {
+    integrationTest(
+      `U5 refuses a substring successor with ${selector ?? "an L1 name"}`,
+      async () => {
+        const active = driver!;
+        const url = `http://127.0.0.1:${server!.port}/save-controls`;
+        const step = {
+          id: "save",
+          do: "click",
+          target: "the Save button",
+          effect: "at_most_once",
+        } as const;
+        const locked: CachedRecipe | undefined = selector
+          ? {
+              selector,
+              target: step.target,
+              match: { url_glob: url, sig: "old signature" },
+              strategy: selector.startsWith("role:") ? "role_name" : "scoped_text",
+            }
+          : undefined;
+        const lock = locked ? { lookup: async () => locked } : undefined;
+        await active.goto(url, { waitForNavigation: false });
+        const control = await resolveStep(step, { driver: active, ...(lock ? { lock } : {}) });
+        expect(control.execution.ok).toBe(true);
+        expect((await active.elementState("#ledger")).text).toBe("saved");
+        expect(control.execution.tier).toBe(locked ? "L0" : "L1");
+
+        await active.goto(url, { waitForNavigation: false });
+        const attempts: string[][] = [];
+        const batch = active.batch.bind(active);
+        active.batch = (steps, options) => {
+          const value = steps[0]?.selector;
+          attempts.push(typeof value === "string" ? [value] : (value ?? []));
+          return batch(steps, options);
+        };
+        try {
+          const result = await resolveStep(step, {
+            driver: active,
+            lock,
+            beforeInput: async () => {
+              await active.evaluateExpression(`
+              document.querySelector('#save').remove();
+              const successor = document.createElement('button');
+              successor.textContent = 'Save and send';
+              successor.onclick = () => { document.querySelector('#ledger').textContent = 'sent'; };
+              document.body.append(successor);
+            `);
+            },
+          });
+          expect(result.execution.dispatchState).toBe("not_dispatched");
+          expect((await active.elementState("#ledger")).text).toBe("");
+          if (locked?.strategy === "scoped_text") expect(attempts[0]).toEqual(["text:=Save"]);
+          else if (locked) expect(attempts[0]).toEqual(["role:button:=Save"]);
+          else
+            expect(attempts[0]).toEqual(
+              expect.arrayContaining(["role:button:=Save", "text:=Save"]),
+            );
+        } finally {
+          active.batch = batch;
+        }
+      },
+      30_000,
+    );
+  }
+
+  integrationTest("U5 sends an authored substring selector unchanged", async () => {
+    const active = driver!;
+    const url = `http://127.0.0.1:${server!.port}/save-controls`;
+    await active.goto(url, { waitForNavigation: false });
+    await active.evaluateExpression(
+      "document.querySelector('#save').textContent = 'Save and send'",
+    );
+    const selector = "role:button:Save";
+    const result = await resolveStep(
+      { id: "save", do: "click", target: selector },
+      { driver: active },
+    );
+    expect(result.execution).toMatchObject({ ok: true, selectorUsed: selector });
+    expect((await active.elementState("#ledger")).text).toBe("saved");
+  });
 
   async function enterFrame() {
     const active = driver!;

@@ -27,6 +27,11 @@
 // still speak the `CachedRecipe` shape (so no parallel code path survives).
 
 import type { InteractiveElement } from "../driver/index.ts";
+import {
+  exactRoleSelector,
+  exactTextSelector,
+  selectorName,
+} from "../driver/normalize-selector.ts";
 import { scoreEntry } from "../lock/portfolio.ts";
 import type { StrategyEntry } from "../lock/types.ts";
 import type { Strategy } from "../types.ts";
@@ -35,11 +40,11 @@ import type { CachedRecipe } from "./types.ts";
 
 /** A parsed durable selector: what element identity it asserts (for uniqueness + role/name check). */
 interface ParsedSelector {
-  /** role_name: `role:Role:Name` (or role-only `role:Role`). */
+  /** role_name: `role:Role:=Name` (or role-only `role:Role`). */
   role?: string;
   name?: string;
   /**
-   * POSITIONAL index (1-based, DOM order) from a `role:Role[N]` / `role:Role:Name[N]` selector
+   * POSITIONAL index (1-based, DOM order) from a `role:Role[N]` / `role:Role:=Name[N]` selector
    * (browser-pilot's positional special selector). When set, the selector resolves to the Nth
    * same-role (and same-name, when `name` is set) element in DOM order — DISCRIMINATING even for a
    * nameless icon `role:button` (Fix 2: an ai_pick over an icon toolbar persists `role:button[N]`).
@@ -52,7 +57,7 @@ interface ParsedSelector {
    * this discriminating selector). `key` is matched against `el.attributes[key]`.
    */
   attr?: { key: string; value: string };
-  /** scoped_text: `text:Name` (interactive-role-only). */
+  /** scoped_text: `text:=Name` (interactive-role-only). */
   text?: string;
   /** structural fingerprint: `fingerprint:role=…;name=…`. */
   fingerprint?: { role: string; name: string };
@@ -85,10 +90,9 @@ export function parseDurableSelector(selector: string): ParsedSelector | undefin
   if (generic?.[1] && generic[2] !== undefined)
     return { attr: { key: generic[1].toLowerCase(), value: generic[2] } };
 
-  // scoped_text → `text:Name`
   if (/^text:/i.test(s)) {
-    const t = s.slice(s.indexOf(":") + 1);
-    return { text: t };
+    const { body, index } = extractTrailingIndex(s.slice(s.indexOf(":") + 1));
+    return { text: selectorName(body), ...(index !== undefined ? { index } : {}) };
   }
 
   // Structural fingerprint → `fingerprint:role=…;name=…`. Accept the legacy pipe form used by
@@ -101,7 +105,7 @@ export function parseDurableSelector(selector: string): ParsedSelector | undefin
     return { fingerprint: { role: legacyFp[1] ?? "", name: legacyFp[2] ?? "" } };
   }
 
-  // role_name → `role:Role:Name` (or role-only `role:Role`), each optionally with a trailing
+  // role_name → `role:Role:=Name` (or role-only `role:Role`), each optionally with a trailing
   // positional `[N]` (browser-pilot `role:button[2]`, `role:button:"Bold"[2]`).
   if (/^role:/i.test(s)) {
     const { body: rawRest, index } = extractTrailingIndex(s.slice(s.indexOf(":") + 1));
@@ -118,13 +122,22 @@ export function parseDurableSelector(selector: string): ParsedSelector | undefin
     const sep = rawRest.indexOf(":");
     const withIndex = index !== undefined ? { index } : {};
     if (sep < 0) return { role: rawRest, ...withIndex };
-    // Strip surrounding quotes on the name (browser-pilot's `role:button:"Bold"` form).
-    const rawName = rawRest.slice(sep + 1).trim();
-    const name = /^(['"]).*\1$/.test(rawName) ? rawName.slice(1, -1) : rawName;
-    return { role: rawRest.slice(0, sep), name, ...withIndex };
+    return {
+      role: rawRest.slice(0, sep),
+      name: selectorName(rawRest.slice(sep + 1)),
+      ...withIndex,
+    };
   }
 
   return undefined;
+}
+
+/** Convert an inferred or learned named selector to exact matching before dispatch. */
+export function exactNamedSelector(selector: string): string {
+  const parsed = parseDurableSelector(selector);
+  if (parsed?.role && parsed.name) return exactRoleSelector(parsed.role, parsed.name, parsed.index);
+  if (parsed?.text) return exactTextSelector(parsed.text, parsed.index);
+  return selector;
 }
 
 /** Does a snapshot element satisfy the identity a parsed selector asserts? */
@@ -176,17 +189,8 @@ function resolveSelector(
 ): InteractiveElement | undefined {
   const parsed = parseDurableSelector(selector);
   if (!parsed) return undefined; // not an identity-bearing selector — can't resolve on it
-  // Positional: the Nth same-role (+ same-name) element in snapshot/DOM order (1-based).
-  if (parsed.index !== undefined && parsed.role !== undefined) {
-    const role = parsed.role.toLowerCase();
-    const sameRole = elements.filter(
-      (el) =>
-        (el.role ?? "").toLowerCase() === role &&
-        (parsed.name === undefined || (el.name ?? "") === parsed.name),
-    );
-    return sameRole[parsed.index - 1];
-  }
   const matches = elements.filter((el) => elementMatches(el, parsed));
+  if (parsed.index !== undefined) return matches[parsed.index - 1];
   if (matches.length !== 1) return undefined; // absent or now-ambiguous
   const el = matches[0]!;
   const exp = expectedRoleName(parsed);
@@ -223,16 +227,9 @@ export function snapshotMatchCount(
 ): number | undefined {
   const parsed = parseDurableSelector(selector);
   if (!parsed) return undefined;
-  if (parsed.index !== undefined && parsed.role !== undefined) {
-    const role = parsed.role.toLowerCase();
-    const sameRole = elements.filter(
-      (el) =>
-        (el.role ?? "").toLowerCase() === role &&
-        (parsed.name === undefined || (el.name ?? "") === parsed.name),
-    );
-    return sameRole[parsed.index - 1] ? 1 : 0;
-  }
-  return elements.filter((el) => elementMatches(el, parsed)).length;
+  const count = elements.filter((el) => elementMatches(el, parsed)).length;
+  if (parsed.index === undefined) return count;
+  return parsed.index >= 1 && parsed.index <= count ? 1 : 0;
 }
 
 /** A single strategy's outcome in the race: what element (if any) it resolved to. */

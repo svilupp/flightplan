@@ -1028,7 +1028,7 @@ target = ["text:Primary", "the primary button"]
 
     const learned = await loadLockFile(lockPath);
     expect(learned.targets[0]?.step).toBe("act");
-    expect(learned.targets[0]?.strategies?.[0]?.selector).toBe("role:button:Primary");
+    expect(learned.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Primary");
 
     // --- Run 2: identical driver state → the stored signature matches → L0 hit + replay. ---
     const d2 = new MockDriver();
@@ -1048,7 +1048,7 @@ target = ["text:Primary", "the primary button"]
     // records the extra green on its track record (greens 1 → 2), so the winner selector is
     // unchanged while its `greens` accumulates — a self-ordering playbook, not a frozen cache.
     const after = await loadLockFile(lockPath);
-    expect(after.targets[0]?.strategies?.[0]?.selector).toBe("role:button:Primary");
+    expect(after.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Primary");
     expect(after.targets[0]?.strategies?.[0]?.greens).toBe(
       (learned.targets[0]?.strategies?.[0]?.greens ?? 0) + 1,
     );
@@ -1120,7 +1120,7 @@ target = ["text:Primary", "the primary button"]
 
     // The lock was rewritten: new winner promoted to the top of the portfolio, old one demoted.
     const healed = await loadLockFile(lockPath);
-    expect(healed.targets[0]?.strategies?.[0]?.selector).toBe("role:button:Primary");
+    expect(healed.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Primary");
     expect(
       healed.targets[0]?.strategies?.some((s) => s.selector === "role:button:OldPrimary"),
     ).toBe(true);
@@ -1663,7 +1663,7 @@ text = "SAVED-OK"
     expect(await Bun.file(lockPath).exists()).toBe(true);
     const learned = await loadLockFile(lockPath);
     expect(learned.targets[0]?.step).toBe("act");
-    expect(learned.targets[0]?.strategies?.[0]?.selector).toBe("role:button:Primary");
+    expect(learned.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Primary");
   });
 
   test("warm L0 replay whose after-assertion FAILS does NOT promote the portfolio (greens frozen, lock byte-stable)", async () => {

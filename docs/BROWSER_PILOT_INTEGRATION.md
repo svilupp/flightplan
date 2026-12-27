@@ -102,7 +102,10 @@ name fallback needs a unique full accessible name, label, or test ID, ignoring c
 spacing, and a leading article. Phrases such as “the Save button” supply the name and role.
 Fill and select can also match a unique field containing all the name words. An identifier such as
 `D1235` after the name needs evidence in the row, page text, or URL. Use an explicit selector or
-enable AI for descriptions that do not name the control.
+enable AI for descriptions that do not name the control. Flightplan generates and replays
+named selectors with exact matching, for example `role:button:=Save` and `text:=Save`.
+You can use Browser Pilot's selector syntax explicitly in a flow. Flightplan sends those
+authored selectors as written.
 
 Add an explicit dismiss step when a cover needs input. Flightplan gives transient covers up to
 `action_ms` to clear and reports a persistent cover before dispatch.

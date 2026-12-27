@@ -108,7 +108,7 @@ describe("L2 resolver — L1 escalates, resolver picks index 0, action succeeds"
     expect(execution.ok).toBe(true);
     expect(execution.tier).toBe("L2");
     expect(execution.strategy).toBe("role_name");
-    expect(execution.durableSelector).toBe("role:button:Create order");
+    expect(execution.durableSelector).toBe("role:button:=Create order");
     expect(execution.signatureBasis).toBeDefined();
     expect(execution.candidates?.length).toBeGreaterThan(0);
     expect(execution.pinnedLabel).toBe("Create order"); // carried for ai_pick labeling

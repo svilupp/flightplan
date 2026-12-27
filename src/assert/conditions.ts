@@ -50,7 +50,11 @@
 // match is: a `*`-glob if the pattern contains `*`, else a case-sensitive SUBSTRING match
 // (so `/checkout` matches `https://x/checkout?ok=1`). VALUE match is EXACT string equality.
 
-import { InvalidSelectorError } from "../driver/normalize-selector.ts";
+import {
+  exactTextSelector,
+  InvalidSelectorError,
+  selectorName,
+} from "../driver/normalize-selector.ts";
 import { isSnapshotConflict } from "../driver/snapshot-retry.ts";
 import type {
   InteractiveElement,
@@ -230,19 +234,17 @@ function parseTarget(target: string): ParsedTarget {
     const sep = body.indexOf(":");
     const role = (sep === -1 ? body : body.slice(0, sep)).trim().toLowerCase();
     if (!role || /[[\]]/.test(role)) throw new InvalidSelectorError("Malformed role selector.");
-    const name = (
-      bracket
-        ? (bracket[2] ?? bracket[3] ?? bracket[4])
-        : sep === -1
-          ? undefined
-          : body.slice(sep + 1)
-    )
-      ?.trim()
-      .replace(/^(['"])([\s\S]*)\1$/, "$2");
+    const name = bracket
+      ? (bracket[2] ?? bracket[3] ?? bracket[4])?.trim()
+      : sep === -1
+        ? undefined
+        : selectorName(body.slice(sep + 1));
     return { kind: "role", role, ...(name !== undefined ? { name } : {}), raw: target };
   }
-  if (target.startsWith("text:"))
-    return { kind: "text", name: target.slice("text:".length), raw: target };
+  if (target.startsWith("text:")) {
+    if (/\[\d+\]$/.test(target)) return { kind: "synthetic", raw: target };
+    return { kind: "text", name: selectorName(target.slice("text:".length)), raw: target };
+  }
   // Explicit `css:` escape hatch for bare CSS (e.g. `css:tr`, `css:div.card`) — mirror
   // `flow/normalize-target.ts`: STRIP the prefix and treat it as synthetic so it resolves via
   // `driver.elementState` (real DOM) rather than being name-matched against the AX snapshot.
@@ -863,7 +865,8 @@ export function evaluateDeterministic(
       // `text` is passed through as an extra substring check (fixes the silent-ignore bug where
       // supplying both dropped the text check entirely).
       const target =
-        assertion.selector ?? (assertion.text !== undefined ? `text:${assertion.text}` : undefined);
+        assertion.selector ??
+        (assertion.text !== undefined ? exactTextSelector(assertion.text) : undefined);
       if (target === undefined) {
         throw new Error("`visible` assertion requires a `selector` or `text`");
       }
@@ -872,7 +875,8 @@ export function evaluateDeterministic(
     }
     case "hidden": {
       const target =
-        assertion.selector ?? (assertion.text !== undefined ? `text:${assertion.text}` : undefined);
+        assertion.selector ??
+        (assertion.text !== undefined ? exactTextSelector(assertion.text) : undefined);
       if (target === undefined) {
         throw new Error("`hidden` assertion requires a `selector` or `text`");
       }

@@ -157,7 +157,7 @@ describe("L1 — durableSelector is NEVER ref:eN", () => {
     expect(r.selectorUsed).toBe("ref:e7");
     // strategy mapped from ref is null at the driver level, but we re-derive from the element:
     expect(r.strategy).toBe("role_name");
-    expect(r.durableSelector).toBe("role:button:Submit order");
+    expect(r.durableSelector).toBe("role:button:=Submit order");
     expect(r.durableSelector?.startsWith("ref:")).toBe(false);
   });
 
@@ -187,8 +187,8 @@ describe("L1 — durableSelector is NEVER ref:eN", () => {
     expect(sent).toEqual([
       "ref:e7",
       "[data-testid='submit-order']",
-      "role:button:Submit order",
-      "text:Submit order",
+      "role:button:=Submit order",
+      "text:=Submit order",
     ]);
   });
 });
@@ -230,11 +230,11 @@ describe("L1 — role verification for scoped_text (risk #8)", () => {
     );
     d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Create order" })]);
     // Force the text: rung to win to prove it was offered.
-    d.setBatchResult(makeSuccessBatch("text:Create order"));
+    d.setBatchResult(makeSuccessBatch("text:=Create order"));
     const r = await resolveL1(clickStep({ target: "Create order" }), ctxFor(d));
     const sent =
       (d.callsTo("batch")[0]!.args[0] as Array<{ selector: string[] }>)[0]?.selector ?? [];
-    expect(sent).toContain("text:Create order");
+    expect(sent).toContain("text:=Create order");
     expect(r.strategy).toBe("scoped_text");
   });
 });

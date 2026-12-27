@@ -23,7 +23,7 @@ import type {
 import { buildHandoff, durableSelectorForElement, strategyForElement } from "../ladder/index.ts";
 import { actionVerbForStep, buildBatchStep } from "../ladder/l1.ts";
 import { capturePageSignature } from "../ladder/page-signature.ts";
-import { resolveSelectorToElement } from "../ladder/revalidate.ts";
+import { exactNamedSelector, resolveSelectorToElement } from "../ladder/revalidate.ts";
 import { buildStrategyArray, confirmedSelectors } from "../ladder/strategy-array.ts";
 import type { LadderTier } from "../ladder/types.ts";
 
@@ -311,7 +311,7 @@ export async function actOnPick(
   // the index can shift), and both are L0-replayable so a subsequent WARM run resolves the SAME icon
   // deterministically at L0 with NO vision. Additive + backward-compatible: when no attribute names
   // are declared (`resolveAttributes` absent/empty) the positional path applies exactly as before, and
-  // a NAMED element is unaffected (it still yields `role:Role:Name`). The SAME context feeds
+  // a NAMED element is unaffected (it still yields `role:Role:=Name`). The SAME context feeds
   // `strategyForElement` + `durableSelectorForElement` below so the learned strategy label + selector
   // stay in agreement (a `[data-cmd=…]` hook rides the cheap `testid` tier).
   const attributeNames = ctx.resolveAttributes;
@@ -320,18 +320,12 @@ export async function actOnPick(
       ? { siblings: elements, attributeNames }
       : { siblings: elements };
 
-  // Build the ordered selector array REF-FIRST. Unlike L1 (whose candidate carries a UNIQUE durable
-  // selector, so selector-first is safe), an AI-tier pick's `chosen.selector` comes from native
-  // ranking and, for a NAMELESS icon element, is the bare NON-UNIQUE `role:<role>` (e.g. `role:button`).
-  // The model chose THIS specific element by index off a FRESH snapshot taken microseconds earlier
-  // (the page is unchanged), so `ref:eN` is authoritative and non-stale — it MUST be probed first.
-  // browser-pilot's `findElement` honors caller ORDER, so a selector-first array would resolve the
-  // FIRST same-role element and return before the ref is ever tried (the candidate-ordering bug).
-  // `chosen.selector` stays as the fallback for a somehow-unresolvable/stale ref; when there is no
-  // ref at all we emit just the selector (never `ref:undefined`).
-  const selectors = chosen.ref ? [`ref:${chosen.ref}`] : [chosen.selector];
-  if (chosen.ref && resolved?.ref === chosen.ref && !chosen.selector.startsWith("ref:"))
-    selectors.push(chosen.selector);
+  // The pick identifies a specific ref. A durable fallback must identify that same element
+  // before dispatch, and any inferred name must remain exact if the ref disappears.
+  const inferredSelector = exactNamedSelector(chosen.selector);
+  const selectors = chosen.ref ? [`ref:${chosen.ref}`] : [inferredSelector];
+  if (chosen.ref && resolved?.ref === chosen.ref && !inferredSelector.startsWith("ref:"))
+    selectors.push(inferredSelector);
   const batchStep = buildBatchStep(step, action, selectors);
   const dispatched = await dispatchResolved(
     ctx,
@@ -378,20 +372,20 @@ export async function actOnPick(
 
   // Learn the winning strategy + a DURABLE selector (mirrors L1 `learnFromResult`).
   let strategy = chosen.strategy;
-  let durableSelector = chosen.selector;
+  let durableSelector = inferredSelector;
   const selectorUsed = sr.selectorUsed;
   if (selectorUsed) {
     const mapped = selectorUsedToStrategy(selectorUsed);
     if (mapped !== null) {
       strategy = mapped;
-      durableSelector = selectorUsed;
+      durableSelector = exactNamedSelector(selectorUsed);
     } else if (element) {
       strategy = strategyForElement(element, durableCtx);
-      durableSelector = durableSelectorForElement(element, durableCtx) ?? chosen.selector;
+      durableSelector = durableSelectorForElement(element, durableCtx) ?? inferredSelector;
     }
   } else if (element) {
     strategy = strategyForElement(element, durableCtx);
-    durableSelector = durableSelectorForElement(element, durableCtx) ?? chosen.selector;
+    durableSelector = durableSelectorForElement(element, durableCtx) ?? inferredSelector;
   }
 
   const exec: StepExecution = {

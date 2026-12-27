@@ -521,7 +521,7 @@ describe("actOnPick — AI-tier pick candidate ordering", () => {
     });
 
     const selectors = batchSelectors(d);
-    expect(selectors).toEqual(["role:button:Save"]); // exactly one entry, no ref rung
+    expect(selectors).toEqual(["role:button:=Save"]); // exactly one entry, no ref rung
     expect(selectors.some((s) => s.includes("ref:undefined"))).toBe(false);
     expect(exec.ok).toBe(true);
     expect(exec.strategy).toBe("role_name");

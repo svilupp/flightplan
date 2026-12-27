@@ -8,9 +8,9 @@
 //
 // §4 priority (PLAN.md §4 / §5 Phase 2):
 //   1) testid     — real DOM `data-testid`/`data-test`/`data-qa` attribute  → `[data-testid=…]`
-//   2) role_name  — accessible role + accessible name  → `role:Role:Name`
+//   2) role_name  — accessible role + accessible name  → `role:Role:=Name`
 //   3) label      — `aria-label` / `placeholder` attribute  → `[aria-label=…]` / `[placeholder=…]`
-//   4) scoped_text— visible text, INTERACTIVE-ROLE-ONLY (role verified; risk #8)  → `text:…`
+//   4) scoped_text— visible text, INTERACTIVE-ROLE-ONLY (role verified; risk #8)  → `text:=…`
 //   5) structural_fingerprint — a11y-tree structural fingerprint  → `fingerprint:…`
 //
 // The `testid` and `label` rungs read real DOM attributes off `InteractiveElement.attributes`,
@@ -20,6 +20,7 @@
 // rest. Author HINTS shaped like a testid still yield a `testid` strategy via `buildHintCandidates`.
 
 import type { InteractiveElement } from "../driver/index.ts";
+import { exactRoleSelector, exactTextSelector } from "../driver/normalize-selector.ts";
 import type { Strategy } from "../types.ts";
 import { isInteractiveRole } from "./fuzzy.ts";
 import { resolveSelectorToElement } from "./revalidate.ts";
@@ -72,7 +73,7 @@ export interface DurableContext {
 }
 
 /**
- * role_name selector: `role:Role:Name` (browser-pilot's interactive role+name special). For a
+ * role_name selector: `role:Role:=Name` (browser-pilot's interactive role+name special). For a
  * NAMELESS element with sibling context, derive the POSITIONAL `role:Role[N]` (Fix 2) — N = the
  * element's 1-based index among same-role siblings in DOM order — which is DISCRIMINATING (resolves
  * to exactly one element) and L0-replayable. Without context (legacy callers) a nameless element
@@ -85,7 +86,7 @@ export function roleNameSelectorForElement(
 ): string | undefined {
   if (!el.role) return undefined;
   if (el.name && el.name.trim().length > 0) {
-    return `role:${el.role}:${el.name}`;
+    return exactRoleSelector(el.role, el.name);
   }
   // Nameless: prefer a POSITIONAL selector when we can compute a stable 1-based DOM index.
   if (ctx?.siblings) {
@@ -166,7 +167,7 @@ export function labelSelectorForElement(el: InteractiveElement): string | undefi
 export function scopedTextSelectorForElement(el: InteractiveElement): string | undefined {
   if (!el.name || el.name.trim().length === 0) return undefined;
   if (!isInteractiveRole(el.role)) return undefined; // ROLE VERIFICATION
-  return `text:${el.name}`;
+  return exactTextSelector(el.name);
 }
 
 /**

@@ -23,6 +23,20 @@ describe("parseDurableSelector", () => {
   test("role_name → role + name", () => {
     expect(parseDurableSelector("role:button:Save")).toEqual({ role: "button", name: "Save" });
   });
+  test("exact name markers and literal suffixes are understood by lock validation", () => {
+    expect(parseDurableSelector('role:button:="Save [2]"')).toEqual({
+      role: "button",
+      name: "Save [2]",
+    });
+    expect(parseDurableSelector('role:button:="Save"[2]')).toEqual({
+      role: "button",
+      name: "Save",
+      index: 2,
+    });
+    expect(parseDurableSelector('text:="Save [2]"')).toEqual({ text: "Save [2]" });
+    expect(parseDurableSelector('text:"Save"')).toEqual({ text: "Save" });
+  });
+
   test("role-only → role", () => {
     expect(parseDurableSelector("role:button")).toEqual({ role: "button" });
   });

@@ -70,9 +70,9 @@ import {
   getBrowserPilotProvenance,
 } from "../driver/browser-pilot-driver.ts";
 import { AuthStateUnavailableError, resolveAuthPlan } from "../driver/connect-resolution.ts";
-import { FrameContextError } from "../driver/frame-context.ts";
 import type { ExtractionSpec } from "../driver/extract.ts";
 import { validateExtraction } from "../driver/extract.ts";
+import { FrameContextError } from "../driver/frame-context.ts";
 import type {
   ActionReceipt,
   DispatchState,

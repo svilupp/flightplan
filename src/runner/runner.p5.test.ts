@@ -929,7 +929,7 @@ target = ["text:Primary", "the Primary button"]
     expect(result.summary.healed_steps).toEqual(["do_login"]);
     expect(result.summary.drift_count).toBe(1);
     const healedLogin = await loadLockFile(loginLock);
-    expect(healedLogin.targets[0]?.strategies?.[0]?.selector).toBe("role:button:Login");
+    expect(healedLogin.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Login");
     expect(
       healedLogin.targets[0]?.strategies?.some((s) => s.selector === "role:button:OldLogin"),
     ).toBe(true);
