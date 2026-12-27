@@ -94,7 +94,7 @@ describe("runFlow with an injected FileSystemPort + flowSource", () => {
     },
   );
 
-  test("stores binary frames through fs and never invokes native media writers", async () => {
+  test("runs from in-memory source, storing every artifact and binary frame through fs", async () => {
     const { fs, files } = makeMemoryFs();
     const binary = new Map<string, Uint8Array>();
     fs.writeBinaryFile = async (path, bytes) => {
@@ -105,7 +105,7 @@ describe("runFlow with an injected FileSystemPort + flowSource", () => {
     const result = await runFlow({
       flowPath: "/virtual/media.toml",
       flowSource: FLOW_SOURCE,
-      fs,
+      fs: Object.freeze(fs), // a host's port is never patched
       env: {},
       out: "/virtual/runs",
       runId: "media",
@@ -123,8 +123,13 @@ describe("runFlow with an injected FileSystemPort + flowSource", () => {
     expect(driver.callsTo("saveScreenshot")).toHaveLength(0);
     expect(driver.callsTo("startRecording")).toHaveLength(0);
     expect(driver.callsTo("stopRecording")).toHaveLength(0);
-    expect(files.has("/virtual/runs/media/summary.json")).toBe(true);
-    expect(existsSync("/virtual/runs/media")).toBe(false);
+    expect(JSON.parse(files.get("/virtual/runs/media/summary.json") ?? "{}").verdict).toBe(
+      "passed",
+    );
+    const runLog = files.get("/virtual/runs/media/run.jsonl") ?? "";
+    expect(runLog).toContain('"run_start"');
+    expect(runLog).toContain('"run_end"');
+    expect(existsSync("/virtual")).toBe(false);
   });
 
   test("rejects unsupported recording before opening a browser or writing artifacts", async () => {
@@ -165,44 +170,6 @@ describe("runFlow with an injected FileSystemPort + flowSource", () => {
     expect(result.exitCode).not.toBe(0);
     expect(result.summary.screenshot_paths).toEqual([]);
     expect(driver.callsTo("teardown")).toHaveLength(1);
-  });
-
-  test("runs from in-memory flow source, writes artifacts only into the injected fs", async () => {
-    const { fs, files } = makeMemoryFs();
-    const driver = new MockDriver();
-    const config = resolveConfigWithDefaults([{}]);
-    const clock = new FakeClock();
-
-    const result = await runFlow({
-      flowPath: "/virtual/flow.toml",
-      flowSource: FLOW_SOURCE,
-      config,
-      out: "/virtual/.flightplan-runs",
-      fs,
-      driverFactory: () => driver,
-      clock,
-      runId: "testrun-fsport-0001",
-      env: {},
-    });
-
-    expect(result.summary.verdict).toBe("passed");
-    expect(result.exitCode).toBe(0);
-
-    // Artifacts landed in the in-memory map, keyed under the injected run dir.
-    expect(files.has(`${result.runDir}/summary.json`)).toBe(true);
-    expect(files.has(`${result.runDir}/run.jsonl`)).toBe(true);
-    const runJsonl = files.get(`${result.runDir}/run.jsonl`) ?? "";
-    expect(runJsonl).toContain('"run_start"');
-    expect(runJsonl).toContain('"run_end"');
-
-    const summaryJson = files.get(`${result.runDir}/summary.json`) ?? "";
-    expect(JSON.parse(summaryJson).verdict).toBe("passed");
-
-    // Nothing leaked to the REAL filesystem: neither the virtual root nor the run dir exists
-    // on disk — every write went through the injected port into the map.
-    expect(existsSync("/virtual")).toBe(false);
-    expect(existsSync(result.runDir)).toBe(false);
-    expect(files.size).toBeGreaterThan(0);
   });
 });
 

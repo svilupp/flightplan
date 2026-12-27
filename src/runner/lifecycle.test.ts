@@ -99,6 +99,7 @@ test("failed connection performs driver cleanup without executing a flow hook", 
   };
   const result = await runFlow(opts);
   expect(result.summary.verdict).toBe("error");
+  expect(result.exitCode).toBe(2);
   expect(driver.callsTo("press")).toHaveLength(0);
   expect(driver.callsTo("teardown")).toHaveLength(1);
 });

@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
+import { getEventListeners } from "node:events";
 import { FakeClock } from "../assert/clock.ts";
 import { resolveConfigWithDefaults } from "../config/index.ts";
 import { MockDriver } from "../driver/index.ts";
@@ -283,14 +284,22 @@ describe("run cancellation and deadlines", () => {
     const { driver } = fixture();
     const controller = new AbortController();
     const control = new RunControl({ signal: controller.signal });
-    driver.teardown = async () => {
-      await Bun.sleep(1200);
-    };
+    const entered = deferred();
+    driver.teardown = () =>
+      new Promise((resolve) => {
+        setTimeout(resolve, 1200);
+        entered.resolve();
+      });
     control.attach(driver);
-    controller.abort();
+    jest.useFakeTimers();
     try {
-      expect(await interruption(control.interrupted())).toMatchObject({ cleanup: "completed" });
+      controller.abort();
+      const done = interruption(control.interrupted());
+      await entered.promise;
+      jest.advanceTimersByTime(1200);
+      expect(await done).toMatchObject({ cleanup: "completed" });
     } finally {
+      jest.useRealTimers();
       control.dispose();
     }
   });
@@ -347,14 +356,12 @@ describe("run cancellation and deadlines", () => {
     const control = new RunControl({ signal: controller.signal });
     controller.abort();
     // Passing the RunInterruptedError itself back in (e.g. a caller re-checking) must not self-cause.
-    const selfError = control.interruptedError!;
-    let caught: unknown;
-    try {
-      await control.interrupted(selfError);
-    } catch (error) {
-      caught = error;
-    }
-    expect((caught as RunInterruptedError).cause).toBeUndefined();
+    const own = await interruption(control.interrupted(control.interruptedError));
+    expect(own.cause).toBeUndefined();
+    const first = new Error("disk exploded");
+    await interruption(control.interrupted(first));
+    const again = await interruption(control.interrupted(new Error("later failure")));
+    expect(again.cause).toBe(first);
     control.dispose();
   });
 
@@ -362,7 +369,8 @@ describe("run cancellation and deadlines", () => {
     const { driver, options } = fixture();
     const controller = new AbortController();
     const result = await runFlow({ ...options, signal: controller.signal, timeoutMs: 1000 });
-    controller.abort();
+    // A long-lived host signal must not accumulate one listener per run.
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
     expect(result.summary.verdict).toBe("passed");
     expect(driver.callsTo("teardown")).toHaveLength(1);
   });

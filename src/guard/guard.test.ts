@@ -231,85 +231,29 @@ test("owner atomic dispatcher permits the approved identity once", async () => {
   expect(raw.callsTo("press")).toHaveLength(1);
   expect(observations[0]?.dispatched).toBe(true);
 });
-for (const field of ["documentId", "targetId", "resourceId", "ownerEpoch", "grantToken"] as const) {
-  test(`owner atomic validation rejects changed ${field} after guard approval`, async () => {
-    let current = {
-      documentId: "doc1",
-      targetId: "button1",
-      resourceId: "order1",
-      ownerEpoch: "owner1",
-      grantToken: "grant1",
-    };
-    const { driver, raw } = guarded({
-      identify: async () => ({ ...current }),
-      evaluate: async () => {
-        current = { ...current, [field]: "changed" };
-        return { decision: "allow", reason: "allowed" };
-      },
-      dispatchAssurance: () => "renderer-same-task-dom",
-      dispatch: async (proposal, invocation) => {
-        if (JSON.stringify(proposal.evidence.identity) !== JSON.stringify(current))
-          throw new GuardBlockedError("identity_changed");
-        return invocation.driver.press("Enter");
-      },
-    });
-    await expect(driver.press("Enter")).rejects.toThrow("identity_changed");
-    expect(raw.callsTo("press")).toHaveLength(0);
-  });
-}
-test("shadow model latency cannot delay authoritative input or consume a snapshot", async () => {
-  let finish!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+test("owner atomic validation rejects a changed identity after guard approval", async () => {
+  let current = {
+    documentId: "doc1",
+    targetId: "button1",
+    resourceId: "order1",
+    ownerEpoch: "owner1",
+    grantToken: "grant1",
+  };
   const { driver, raw } = guarded({
-    mode: "shadow",
+    identify: async () => ({ ...current }),
     evaluate: async () => {
-      await gate;
-      return { decision: "deny", reason: "policy" };
+      current = { ...current, resourceId: "changed" };
+      return { decision: "allow", reason: "allowed" };
+    },
+    dispatchAssurance: () => "renderer-same-task-dom",
+    dispatch: async (proposal, invocation) => {
+      if (JSON.stringify(proposal.evidence.identity) !== JSON.stringify(current))
+        throw new GuardBlockedError("identity_changed");
+      return invocation.driver.press("Enter");
     },
   });
-  const pending = driver.press("Enter");
-  await new Promise((resolve) => setTimeout(resolve, 1));
-  expect(raw.callsTo("press")).toHaveLength(1);
-  expect(raw.callsTo("snapshot")).toHaveLength(0);
-  finish();
-  await pending;
-});
-test("unsafe image evidence is withheld before model transport", async () => {
-  let requests = 0;
-  const evaluate = createJevGuard({
-    apiKey: "fake",
-    policy: "policy",
-    imageEvidence: async (p) => ({
-      proposalId: p.id,
-      documentId: "doc",
-      evidence: { pixelsSafe: false } as never,
-    }),
-    fetchFn: (async () => {
-      requests++;
-      return new Response("{}");
-    }) as unknown as typeof fetch,
-  });
-  expect(
-    await evaluate(
-      {
-        ...proposal,
-        evidence: {
-          ...proposal.evidence,
-          identity: {
-            documentId: "doc",
-            targetId: "target",
-            resourceId: "resource",
-            ownerEpoch: "owner",
-            grantToken: "grant",
-          },
-        },
-      },
-      new AbortController().signal,
-    ),
-  ).toEqual({ decision: "unknown", reason: "jev_unavailable" });
-  expect(requests).toBe(0);
+  await expect(driver.press("Enter")).rejects.toThrow("identity_changed");
+  expect(raw.callsTo("press")).toHaveLength(0);
 });
 test("redacted snapshot evidence and payload values never reach guard transport", async () => {
   const raw = new MockDriver();
@@ -345,16 +289,21 @@ test("cancellation after model approval cannot enter the atomic dispatcher", asy
   let dispatched = false;
   const { driver } = guarded({
     signal: controller.signal,
-    evaluate: async () => {
-      controller.abort();
-      return { decision: "allow", reason: "allowed" };
-    },
+    // Abort as the approval is read, after the model has already answered.
+    evaluate: async () => ({
+      get decision() {
+        controller.abort();
+        return "allow" as const;
+      },
+      reason: "allowed",
+    }),
+    dispatchAssurance: () => "renderer-same-task-dom",
     dispatch: async () => {
       dispatched = true;
       return true;
     },
   });
-  await expect(driver.press("Enter")).rejects.toThrow();
+  await expect(driver.press("Enter")).rejects.toThrow("cancelled");
   expect(dispatched).toBe(false);
 });
 
@@ -410,8 +359,11 @@ test("shadow returns authoritative result before evaluator and observer complete
     },
     timeoutMs: 5,
   });
-  expect(await driver.press("Enter")).toBe(true);
+  // The input neither starts after the evaluator nor waits for it: both would need a timer.
+  const nextTurn = new Promise((resolve) => setImmediate(resolve, "still waiting"));
+  expect(await Promise.race([driver.press("Enter"), nextTurn])).toBe(true);
   expect(raw.callsTo("press")).toHaveLength(1);
+  expect(raw.callsTo("snapshot")).toHaveLength(0);
   finish();
   const { drainGuardObservations } = await import("./driver.ts");
   await drainGuardObservations(driver);
@@ -453,47 +405,47 @@ test("same URL image from another document cannot enter guard transport", async 
   expect(requests).toBe(0);
 });
 
-test("a verified image bound to proposal and document reaches the strict image transport", async () => {
-  const source = await Bun.file("src/ai/typesafe.test.ts").text();
-  const data = source.match(/data_base64:\s*"([A-Za-z0-9+/=]+)"/)?.[1];
-  if (!data) throw new Error("synthetic PNG missing");
-  let requests = 0;
-  const evaluate = createJevGuard({
-    apiKey: "fake",
-    policy: "allow read",
-    imageEvidence: async (p) => ({
-      proposalId: p.id,
-      documentId: "doc",
-      evidence: {
-        captureId: "synthetic",
-        url: p.evidence.url,
-        frameId: "frame",
-        signature: "signature",
-        observedAtMs: Date.now(),
-        image: { format: "png", data_base64: data, width: 280, height: 280 },
-        geometry: {},
-        viewport: { width: 280, height: 280, scrollX: 0, scrollY: 0, dpr: 1 },
-        pixelsSafe: true,
-      },
-    }),
-    validateImage: async () => true,
-    fetchFn: (async (_url: unknown, init?: RequestInit) => {
-      requests++;
-      const request = JSON.parse(typeof init?.body === "string" ? init.body : "{}");
-      expect(request.assets.guard_image.format).toBe("png");
-      return new Response(
-        JSON.stringify({
-          model: "jev-1.14.0",
-          answers: Object.fromEntries(
-            Object.keys(request.questions).map((key) => [key, { type: "noul", noul: 1 }]),
-          ),
-          usage: { input_tokens: 20, output_tokens: 0 },
-        }),
-      );
-    }) as unknown as typeof fetch,
-  });
-  expect(
-    (
+/** A valid 280 × 280 black PNG, the smallest size the transport accepts. */
+const BLANK_PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAARgAAAEYAQAAAACv9dQhAAAAIElEQVR42u3BMQEAAADCoPVP7W8GoAAAAAAAAAAAAIA3J2AAAdzYCbkAAAAASUVORK5CYII=";
+for (const pixelsSafe of [true, false]) {
+  test(`${pixelsSafe ? "a verified image bound to proposal and document reaches" : "an image with unsafe pixels is withheld before"} the model transport`, async () => {
+    let requests = 0;
+    const evaluate = createJevGuard({
+      apiKey: "fake",
+      policy: "allow read",
+      imageEvidence: async (p) => ({
+        proposalId: p.id,
+        documentId: "doc",
+        evidence: {
+          captureId: "synthetic",
+          url: p.evidence.url,
+          frameId: "frame",
+          signature: "signature",
+          observedAtMs: Date.now(),
+          image: { format: "png", data_base64: BLANK_PNG, width: 280, height: 280 },
+          geometry: {},
+          viewport: { width: 280, height: 280, scrollX: 0, scrollY: 0, dpr: 1 },
+          pixelsSafe,
+        },
+      }),
+      validateImage: async () => true,
+      fetchFn: (async (_url: unknown, init?: RequestInit) => {
+        requests++;
+        const request = JSON.parse(typeof init?.body === "string" ? init.body : "{}");
+        expect(request.assets.guard_image.format).toBe("png");
+        return new Response(
+          JSON.stringify({
+            model: "jev-1.14.0",
+            answers: Object.fromEntries(
+              Object.keys(request.questions).map((key) => [key, { type: "noul", noul: 1 }]),
+            ),
+            usage: { input_tokens: 20, output_tokens: 0 },
+          }),
+        );
+      }) as unknown as typeof fetch,
+    });
+    expect(
       await evaluate(
         {
           ...proposal,
@@ -509,11 +461,13 @@ test("a verified image bound to proposal and document reaches the strict image t
           },
         },
         new AbortController().signal,
-      )
-    ).decision,
-  ).toBe("allow");
-  expect(requests).toBe(1);
-});
+      ),
+    ).toMatchObject(
+      pixelsSafe ? { decision: "allow" } : { decision: "unknown", reason: "jev_unavailable" },
+    );
+    expect(requests).toBe(pixelsSafe ? 1 : 0);
+  });
+}
 
 test("native owner serialization cannot silently satisfy renderer-atomic policy", async () => {
   let dispatched = 0;
