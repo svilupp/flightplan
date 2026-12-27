@@ -51,6 +51,7 @@ import {
   type WebMcpEvidence,
   writeSummary,
 } from "../artifacts/index.ts";
+import { observeAssertion } from "../assert/engine.ts";
 import {
   type AssertClock,
   type AssertContext,
@@ -65,6 +66,7 @@ import {
   BrowserPilotDriver,
   type BrowserPilotDriverOptions,
   type DialogPolicy,
+  EmitPreflightError,
   getBrowserPilotProvenance,
 } from "../driver/browser-pilot-driver.ts";
 import { AuthStateUnavailableError, resolveAuthPlan } from "../driver/connect-resolution.ts";
@@ -113,12 +115,12 @@ import {
   setGuardStep,
 } from "../guard/index.ts";
 import { runWithInvocation } from "../invocation/run.ts";
+import { mayHaveDispatched } from "../ladder/dispatch.ts";
 import {
   createLadder,
   type LadderResult,
   type ResolveContext,
   resolveVisionBatch,
-  type StepExecution,
 } from "../ladder/index.ts";
 import {
   type CacheOptions,
@@ -281,12 +283,11 @@ interface RunState {
   advisoryVerdict: AdvisoryVerdictKind | null;
   /**
    * The L4 advisor verdicts to act on after the loop (heal-write / proposed-patch), captured with
-   * the step + any validated `signatureBasis` from a deeper acting tier (Phase 4).
+   * the step for proposal artifacts.
    */
   advisorySteps: Array<{
     step: Step;
     verdict: AdvisoryVerdict;
-    signatureBasis?: { sig: string; url: string };
   }>;
   /** The materialized `proposed-patches/` file path, set on an `intent_changed` verdict. */
   proposedPatchPath: string | null;
@@ -384,6 +385,7 @@ interface RunServices {
    * FakeClock incurs zero real delay.
    */
   settleMs: number;
+  actionTimeoutMs: number;
   /**
    * L0 cache-hit-quality tuning from `[cache]` config (L0 cache-hit quality — Layer 2). Threaded
    * into each ladder step's `ResolveContext.cache` (flow-level defaults; a per-step `cache` mode
@@ -622,6 +624,60 @@ async function emitLadderTrace(
 // Assertions
 // ---------------------------------------------------------------------------
 
+/** Only a write can take credit for a change between its own before and after observations. */
+function isWrite(step: Step): boolean {
+  if (step.effect === "observe") return false;
+  return (
+    LADDER_VERBS.has(step.do) ||
+    ["goto", "press", "emit", "eval", "evaluate", "yield"].includes(step.do) ||
+    (step.do === "webmcp_call" && step.effect !== undefined)
+  );
+}
+
+function directMetadata(step: Step, dispatchState: DispatchState) {
+  return {
+    dispatchState,
+    retrySafe: dispatchState === "not_dispatched" || step.effect === "observe",
+  };
+}
+
+function directFailure(error: unknown): DispatchState {
+  if (error instanceof OwnerActionError) return error.dispatchState;
+  if (
+    error instanceof GuardBlockedError ||
+    error instanceof InvalidSelectorError ||
+    error instanceof KeyboardPreflightError ||
+    error instanceof EmitPreflightError
+  )
+    return "not_dispatched";
+  return "uncertain";
+}
+
+/** Read each postcondition once, sharing a snapshot only when an assertion asks for one. */
+async function observePostconditions(
+  assertions: readonly Assertion[],
+  ctx: AssertContext,
+): Promise<boolean> {
+  let snapshot: ReturnType<Driver["snapshot"]> | undefined;
+  const read = () => {
+    // BP 0.8 snapshots the main document. A frame-local CSS observation is still safe.
+    if (ctx.driver.currentFrame() !== null && ctx.driver.isCrossOriginFrame?.() !== false)
+      throw new Error("Frame-local snapshot unavailable");
+    snapshot ??= ctx.driver.snapshot();
+    return snapshot;
+  };
+  let observedFalse = false;
+  for (const assertion of assertions) {
+    try {
+      if ((await observeAssertion(assertion, ctx, read)) === false) observedFalse = true;
+    } catch (err) {
+      if (err instanceof RunInterruptedError) throw err;
+      // A failed read supplies no evidence about the state before input.
+    }
+  }
+  return observedFalse;
+}
+
 /**
  * Run the phase's assertions, emit an `assertion_result` per result, and fold failures into the
  * run state. Returns whether the phase produced ANY failing assertion (so the caller can apply
@@ -637,14 +693,12 @@ async function runAndRecordAssertions(
   state: RunState,
   span: SpanHandle,
   redactor: Redactor,
-): Promise<{ anyFailed: boolean; deterministicCount: number; deterministicFailed: number }> {
-  if (assertions.length === 0)
-    return { anyFailed: false, deterministicCount: 0, deterministicFailed: 0 };
+): Promise<{ anyFailed: boolean; deterministicCount: number }> {
+  if (assertions.length === 0) return { anyFailed: false, deterministicCount: 0 };
   // Thread the step id so a routed `ai_judge` labels its `ai_call` purpose `judge:<stepId>`.
   const results = await runAssertions(assertions, { ...assertCtx, stepId }, phase);
   let anyFailed = false;
   let deterministicCount = 0;
-  let deterministicFailed = 0;
   for (const r of results) {
     if (r.type !== "ai_judge") deterministicCount += 1;
     // Redact the human-readable assertion message BEFORE it reaches any sink. The deterministic
@@ -668,7 +722,6 @@ async function runAndRecordAssertions(
     );
     if (!r.pass) {
       anyFailed = true;
-      if (r.type !== "ai_judge") deterministicFailed += 1;
       state.failedAssertions.push({ step: stepId, type: r.type, detail: message });
       // A failed assertion fails the run ONLY when fail_on_assertion is true. With it false,
       // failures are reported (above) but treated as non-fatal warnings (the verdict stays
@@ -679,7 +732,7 @@ async function runAndRecordAssertions(
       }
     }
   }
-  return { anyFailed, deterministicCount, deterministicFailed };
+  return { anyFailed, deterministicCount };
 }
 
 function normalizeDialogPolicy(policy: NonNullable<Step["dialog"]>): NativeDialogPolicy {
@@ -851,17 +904,10 @@ interface StepActionOutcome {
   /**
    * The TERMINAL L4 advisor verdict, when the step exhausted the ladder and the advisor classified
    * it (Phase 4). The step still counts as failed (the advisor never resolves+acts); the runner
-   * acts on the verdict after the loop (heal-write / proposed-patch / nothing) and surfaces it in
+   * can write a proposal after the loop and surfaces the advisory verdict in
    * the summary, but it NEVER overrides the run verdict.
    */
   advisory?: AdvisoryVerdict;
-  /**
-   * A validated pre-action `signatureBasis` from a deeper acting tier, carried so an L4 `heal`
-   * verdict can be persisted against the page it was learned on. Absent in practice today (the
-   * advisor never acts), in which case a `heal` verdict is recorded but the speculative write is
-   * skipped.
-   */
-  signatureBasis?: { sig: string; url: string };
   dispatchState?: DispatchState;
   retrySafe?: boolean;
   matchedConditions?: MatchedCondition[];
@@ -894,13 +940,33 @@ async function performStepAction(
   runtime: AiRuntime | undefined,
   services: RunServices,
   span: SpanHandle,
-  preResolved?: LadderResult,
+  hooks: {
+    preResolved?: LadderResult;
+    beforeInput?: () => Promise<void>;
+    recordAction: (action: StepActionOutcome) => void;
+  },
 ): Promise<StepActionOutcome> {
   setGuardStep(driver, step);
+  const traceDirectAction = async (
+    selectorOrIntent: string,
+    ok: boolean,
+    dispatchState: DispatchState,
+  ) => {
+    const metadata = directMetadata(step, dispatchState);
+    hooks.recordAction({ ok, ...metadata });
+    const evidence = { action: step.do, selectorOrIntent, ok, durationMs: 0, ...metadata };
+    await writers.trace.emitBrowserAction(evidence);
+    span.event(
+      TELEMETRY_EVENTS.browserAction,
+      browserActionEventAttrs({ type: "browser_action", ts: 0, ...evidence }),
+    );
+    return metadata;
+  };
   switch (step.do) {
     case "yield": {
       if (!services.yieldHost)
         return { ok: false, error: "yield_host_unavailable", dispatchState: "not_dispatched" };
+      await hooks.beforeInput?.();
       try {
         await runYield(services.yieldHost, {
           task: services.redactor.redactText(step.task),
@@ -1036,6 +1102,7 @@ async function performStepAction(
     case "goto": {
       const start = clock.now();
       let error: string | undefined;
+      await hooks.beforeInput?.();
       try {
         await driver.goto(
           step.url,
@@ -1067,33 +1134,26 @@ async function performStepAction(
     }
     case "press": {
       let ok: boolean;
-      let preflightError: KeyboardPreflightError | undefined;
+      let dispatchState: DispatchState;
+      let error: string | undefined;
+      await hooks.beforeInput?.();
       try {
         ok = await driver.press(step.key);
-      } catch (error) {
-        if (!(error instanceof KeyboardPreflightError)) throw error;
+        dispatchState = ok ? "dispatched" : "uncertain";
+      } catch (err) {
+        if (err instanceof RunInterruptedError) throw err;
         ok = false;
-        preflightError = error;
+        dispatchState = directFailure(err);
+        error = err instanceof Error ? err.message : String(err);
       }
-      const ba = {
-        action: "press",
-        selectorOrIntent: services.redactor.redactText(step.key),
+      const metadata = await traceDirectAction(
+        services.redactor.redactText(step.key),
         ok,
-        durationMs: 0,
-      };
-      await writers.trace.emitBrowserAction(ba);
-      span.event(
-        TELEMETRY_EVENTS.browserAction,
-        browserActionEventAttrs({ type: "browser_action", ts: 0, ...ba }),
+        dispatchState,
       );
-      if (preflightError)
-        return {
-          ok: false,
-          error: preflightError.message,
-          dispatchState: "not_dispatched",
-          retrySafe: true,
-        };
-      return ok ? { ok: true } : { ok: false, error: `press ${step.key} failed` };
+      return ok
+        ? { ok, ...metadata }
+        : { ok, error: error ?? `press ${step.key} failed`, ...metadata };
     }
     case "assert": {
       // A standalone assert step has no action of its own — its assertions run in the
@@ -1154,10 +1214,6 @@ async function performStepAction(
           error:
             `step ${step.id} declares an emit step, but the connected driver does not support ` +
             "emitCommand (browser-pilot >=0.2.0 required for the emit step's page.emitMessage)",
-          // Never attempted a send — a clean, non-dispatched failure. emit owns its OWN
-          // delivery/reply proof (EmitCommandResult) rather than the generic dispatch-receipt
-          // machinery other verbs use, so this is always a normal step failure, never the
-          // uncertain-dispatch → inconclusive path shared by click/fill/etc.
           dispatchState: "not_dispatched",
         };
       }
@@ -1181,50 +1237,35 @@ async function performStepAction(
           : {}),
       };
       const redactedPayload = services.redactor.redactText(payload);
-      const emitBa = async (ok: boolean): Promise<void> => {
-        const ba = { action: "emit", selectorOrIntent: redactedPayload, ok, durationMs: 0 };
-        await writers.trace.emitBrowserAction(ba);
-        span.event(
-          TELEMETRY_EVENTS.browserAction,
-          browserActionEventAttrs({ type: "browser_action", ts: 0, ...ba }),
-        );
-      };
-      // A dispatch/delivery failure (bp's `EmitTargetError` for an ambiguous socket, an
-      // `awaitReply` timeout, or any other rejection) is a normal STEP failure — not an infra
-      // error — so it is caught here rather than left to propagate to the run-loop's try/catch
-      // (which maps an uncaught throw to verdict `error`, per the runner's INFRA-vs-step-failure
-      // split). Normal `on_fail`/verdict machinery then applies exactly as for any other verb.
       let result: EmitCommandResult;
+      await hooks.beforeInput?.();
       try {
         result = await driver.emitCommand(emitOpts);
       } catch (err) {
         if (err instanceof RunInterruptedError) throw err;
-        await emitBa(false);
+        const metadata = await traceDirectAction(redactedPayload, false, directFailure(err));
         const detail = err instanceof Error ? err.message : String(err);
         return {
           ok: false,
           error: `emit step ${step.id} failed: ${detail}`,
-          dispatchState: "not_dispatched",
+          ...metadata,
         };
       }
       const awaitedReply = step.await_reply !== undefined;
       const replyMissing = awaitedReply && result.reply === undefined;
       const ok = result.delivered && !replyMissing;
-      await emitBa(ok);
+      const metadata = await traceDirectAction(
+        redactedPayload,
+        ok,
+        result.delivered ? "dispatched" : "uncertain",
+      );
       if (!ok) {
         if (!result.delivered) {
-          // `delivered: false` with `reason: "dispatched-unconfirmed"` means the frame was SENT
-          // but bp could not confirm it over the wire (no `Network.webSocketFrameSent` proof) —
-          // an uncertain dispatch, exactly like a click whose input events fired but whose effect
-          // is unconfirmed. Any OTHER `delivered: false` reason (e.g. no matching socket) never
-          // sent a frame at all, so it stays `not_dispatched`.
-          const dispatchState: DispatchState =
-            result.reason === "dispatched-unconfirmed" ? "uncertain" : "not_dispatched";
           const reason = `not delivered${result.reason ? ` (${result.reason})` : ""}`;
           return {
             ok: false,
             error: `emit step ${step.id}: ${reason}`,
-            dispatchState,
+            ...metadata,
           };
         }
         // `delivered: true` but the awaited reply never arrived: the frame WAS dispatched (and
@@ -1233,10 +1274,10 @@ async function performStepAction(
         return {
           ok: false,
           error: `emit step ${step.id}: awaited reply was not received before timeout`,
-          dispatchState: "dispatched",
+          ...metadata,
         };
       }
-      return { ok: true };
+      return { ok: true, ...metadata };
     }
     case "webmcp_call": {
       if (!driver.webmcpCall) {
@@ -1296,6 +1337,7 @@ async function performStepAction(
         );
       };
       let result: WebMcpCallResult;
+      await hooks.beforeInput?.();
       try {
         result = await driver.webmcpCall(opts);
       } catch (err) {
@@ -1370,40 +1412,28 @@ async function performStepAction(
       const redactedIntent = services.redactor.redactText(
         step.frame !== undefined ? `eval in ${step.frame}` : "eval",
       );
-      const evalBa = async (ok: boolean): Promise<void> => {
-        const ba = { action: "eval", selectorOrIntent: redactedIntent, ok, durationMs: 0 };
-        await writers.trace.emitBrowserAction(ba);
-        span.event(
-          TELEMETRY_EVENTS.browserAction,
-          browserActionEventAttrs({ type: "browser_action", ts: 0, ...ba }),
-        );
-      };
       let result: Awaited<ReturnType<Driver["evalInFrame"]>>;
+      await hooks.beforeInput?.();
       try {
         result = await driver.evalInFrame(evalOpts);
       } catch (err) {
         if (err instanceof RunInterruptedError) throw err;
-        await evalBa(false);
+        const metadata = await traceDirectAction(redactedIntent, false, directFailure(err));
         const detail = err instanceof Error ? err.message : String(err);
         return {
           ok: false,
           error: `eval step ${step.id} failed: ${detail}`,
-          dispatchState: "not_dispatched",
+          ...metadata,
         };
       }
       if (!result.ok) {
-        await evalBa(false);
-        // A frame that could never be entered means NOTHING ran — cleanly `not_dispatched`. A
-        // thrown script exception means the frame WAS entered and the script started executing
-        // before failing — its side effects (if any) are unknown, so it's `uncertain`, mirroring
-        // the emit case's `dispatched-unconfirmed`. An older driver that hasn't been updated to
-        // report `phase` falls back to `not_dispatched` (the prior, more conservative behavior).
         const dispatchState: DispatchState =
-          result.phase === "script" ? "uncertain" : "not_dispatched";
+          result.dispatchState ?? (result.phase === "frame" ? "not_dispatched" : "uncertain");
+        const metadata = await traceDirectAction(redactedIntent, false, dispatchState);
         return {
           ok: false,
           error: `eval step ${step.id}: ${result.error ?? "evaluation failed"}`,
-          dispatchState,
+          ...metadata,
         };
       }
       // `expect` gates success and REPLACES the normal fill-verification path: "truthy" (default)
@@ -1413,15 +1443,15 @@ async function performStepAction(
         step.expect === "truthy"
           ? Boolean(result.value)
           : JSON.stringify(result.value) === step.expect;
-      await evalBa(expectOk);
+      const metadata = await traceDirectAction(redactedIntent, expectOk, "dispatched");
       if (!expectOk) {
         return {
           ok: false,
           error: `eval step ${step.id}: result did not satisfy expect = ${JSON.stringify(step.expect)}`,
-          dispatchState: "dispatched",
+          ...metadata,
         };
       }
-      return { ok: true };
+      return { ok: true, ...metadata };
     }
     case "evaluate": {
       // Bare escape-hatch JS expression (browser-pilot's `page.evaluate`), which already routes
@@ -1441,28 +1471,20 @@ async function performStepAction(
       const redactedIntent = step.secret
         ? services.redactor.redactText(step.expression)
         : step.expression;
-      const evaluateBa = async (ok: boolean): Promise<void> => {
-        const ba = { action: "evaluate", selectorOrIntent: redactedIntent, ok, durationMs: 0 };
-        await writers.trace.emitBrowserAction(ba);
-        span.event(
-          TELEMETRY_EVENTS.browserAction,
-          browserActionEventAttrs({ type: "browser_action", ts: 0, ...ba }),
-        );
-      };
+      await hooks.beforeInput?.();
       try {
         await driver.evaluateExpression(step.expression);
       } catch (err) {
         if (err instanceof RunInterruptedError) throw err;
-        await evaluateBa(false);
+        const metadata = await traceDirectAction(redactedIntent, false, directFailure(err));
         const detail = err instanceof Error ? err.message : String(err);
         return {
           ok: false,
           error: `evaluate step ${step.id} failed: ${detail}`,
-          dispatchState: "not_dispatched",
+          ...metadata,
         };
       }
-      await evaluateBa(true);
-      return { ok: true };
+      return { ok: true, ...(await traceDirectAction(redactedIntent, true, "dispatched")) };
     }
     case "run": {
       // `run` steps are flattened into concrete child steps at LOAD time (flow/run.ts,
@@ -1486,7 +1508,12 @@ async function performStepAction(
       // snapshot (`snapshot.url`), and an extra `page.url()` CDP round-trip immediately before
       // the L1 snapshot was observed to destabilise browser-pilot's resolution over the shared
       // snapshot (browser-pilot 0.1.0). The lock hook (when present) gates L0; absent → L0 misses → L1.
-      const ctx: ResolveContext = { driver, now: () => clock.now() };
+      const ctx: ResolveContext = {
+        driver,
+        now: () => clock.now(),
+        actionTimeoutMs: services.actionTimeoutMs,
+        ...(hooks.beforeInput ? { beforeInput: hooks.beforeInput } : {}),
+      };
       // Inject the run clock as the repair sleep (auto-repair's `missing`/`disabled` waits honor
       // the FakeClock in tests instead of incurring real timers). Additive/no-op when repair is
       // not reached (P5_DESIGN.md §1 / validation follow-up).
@@ -1523,8 +1550,11 @@ async function performStepAction(
       }
       let popup: NewPageResult | undefined;
       let result: LadderResult;
-      const resolve = async (): Promise<LadderResult> =>
-        preResolved ?? ladder.resolveStep(step, ctx);
+      const resolve = async (): Promise<LadderResult> => {
+        const resolved = hooks.preResolved ?? (await ladder.resolveStep(step, ctx));
+        hooks.recordAction(resolved.execution);
+        return resolved;
+      };
       if (expectation && driver.expectNewPage) {
         popup = await driver.expectNewPage(toDriverPopupExpectation(expectation), async () => {
           result = await resolve();
@@ -1625,7 +1655,6 @@ async function performStepAction(
         ...(exec.anchor !== undefined ? { anchor: exec.anchor } : {}),
       };
       if (exec.advisory) out.advisory = exec.advisory;
-      if (exec.signatureBasis) out.signatureBasis = exec.signatureBasis;
       if (exec.dispatchState !== undefined) out.dispatchState = exec.dispatchState;
       if (exec.retrySafe !== undefined) out.retrySafe = exec.retrySafe;
       if (exec.matchedConditions !== undefined) out.matchedConditions = exec.matchedConditions;
@@ -1838,9 +1867,9 @@ async function executeSteps(
       // A possible post-dispatch failure is observation-only. Do not let `on_fail = self` or a
       // recovery jump turn an uncertain transport result into a second side effect.
       if (
-        failedAction?.dispatchState === "dispatched" ||
-        failedAction?.dispatchState === "uncertain" ||
-        failedAction?.retrySafe === false
+        failedAction?.retrySafe === false ||
+        (mayHaveDispatched(failedAction?.dispatchState) &&
+          !(step.effect === "observe" && failedAction?.retrySafe === true))
       ) {
         return null;
       }
@@ -1908,6 +1937,8 @@ async function executeSteps(
     };
 
     let performedAction: StepActionOutcome | undefined;
+    let stepRecorded = false;
+    const write = isWrite(step);
     try {
       setGuardStep(driver, step);
       if (driver.setDialogPolicy) {
@@ -1921,6 +1952,9 @@ async function executeSteps(
       stepAssertCtx.beforeState = await captureBeforeState(driver, step);
       // (1) before-phase assertions (e.g. preconditions).
       const beforeAssertions = "assert" in step && step.assert ? step.assert : [];
+      const afterAssertions = beforeAssertions.filter(
+        (assertion) => assertionPhase(assertion) === "after",
+      );
       const before = await runAndRecordAssertions(
         beforeAssertions,
         "before",
@@ -1966,6 +2000,7 @@ async function executeSteps(
 
       // (2) the step action.
       let action: StepActionOutcome;
+      let beforeObservedFalse = false;
       try {
         // Vision batching (PLAN_v003 §4 v003-3): when the loop reaches the HEAD of a ≥2-step run of
         // consecutive same-page vision-hinted targeting steps (and an AI runtime is wired), resolve
@@ -2015,7 +2050,22 @@ async function executeSteps(
           runtime,
           services,
           stepSpan,
-          preResolved,
+          {
+            ...(preResolved ? { preResolved } : {}),
+            ...(write && afterAssertions.length
+              ? {
+                  beforeInput: async () => {
+                    beforeObservedFalse = await observePostconditions(
+                      afterAssertions,
+                      stepAssertCtx,
+                    );
+                  },
+                }
+              : {}),
+            recordAction: (outcome) => {
+              performedAction = outcome;
+            },
+          },
         );
       } catch (err) {
         // A budget overflow propagates from the AI tiers — re-throw so the per-step budget handler
@@ -2024,6 +2074,7 @@ async function executeSteps(
         // A cancellation/deadline is an embedding error, not a step or harness failure — propagate
         // immediately rather than folding it into `state.runError`.
         if (err instanceof RunInterruptedError) throw err;
+        if (write && mayHaveDispatched(performedAction?.dispatchState)) throw err;
         // Any other driver/ladder throw is an INFRA error → abort the run with verdict `error`.
         const detail = err instanceof Error ? err.message : String(err);
         const unsupportedOptions =
@@ -2056,7 +2107,6 @@ async function executeSteps(
         state.advisorySteps.push({
           step,
           verdict: action.advisory,
-          ...(action.signatureBasis ? { signatureBasis: action.signatureBasis } : {}),
         });
       }
 
@@ -2071,11 +2121,9 @@ async function executeSteps(
       stepAssertCtx.actionResults = state.actionResults;
       let afterFailed = false;
       let afterDeterministicCount = 0;
-      let afterDeterministicFailed = 0;
       const mayObserve =
         action.ok || action.dispatchState === "dispatched" || action.dispatchState === "uncertain";
       if (mayObserve) {
-        const afterAssertions = "assert" in step && step.assert ? step.assert : [];
         const after = await runAndRecordAssertions(
           afterAssertions,
           "after",
@@ -2088,7 +2136,6 @@ async function executeSteps(
         );
         afterFailed = after.anyFailed;
         afterDeterministicCount = after.deterministicCount;
-        afterDeterministicFailed = after.deterministicFailed;
       }
 
       const captured = await captureStepValues(driver, step, action.actionResult);
@@ -2125,7 +2172,8 @@ async function executeSteps(
         action.popup?.matched !== false &&
         (action.dispatchState === "dispatched" || action.dispatchState === "uncertain") &&
         afterDeterministicCount > 0 &&
-        afterDeterministicFailed === 0 &&
+        !afterFailed &&
+        (!write || beforeObservedFalse) &&
         (step.do !== "goto" ||
           step.assert?.some(
             (assertion) =>
@@ -2251,6 +2299,7 @@ async function executeSteps(
         ...(transportAmbiguous ? { transportAmbiguous: true } : {}),
         ...(Object.keys(persistedCaptured).length > 0 ? { captures: persistedCaptured } : {}),
       });
+      stepRecorded = true;
       endStep(stepOk, durationMs, healed, action.tier);
 
       if (jump !== null) {
@@ -2400,7 +2449,31 @@ async function executeSteps(
         endStep(false, clock.now() - stepStart, false);
         break;
       }
-      endStep(false, clock.now() - stepStart, false);
+      if (
+        !(err instanceof RunInterruptedError) &&
+        !stepRecorded &&
+        write &&
+        performedAction &&
+        mayHaveDispatched(performedAction.dispatchState)
+      ) {
+        const reason = err instanceof Error ? err.message : String(err);
+        const detail = services.redactor.redactText(
+          `step ${step.id} lost post-dispatch evidence: ${reason}`,
+        );
+        state.inconclusiveReason ??= detail;
+        state.failedStep ??= step.id;
+        state.aborted = true;
+        const durationMs = clock.now() - stepStart;
+        const metadata = { ...performedAction, retrySafe: false };
+        recordStepSummary(state, step, false, metadata.tier, detail, false, durationMs, metadata);
+        await emitStepEnd(writers, step.id, false, durationMs, {
+          ...metadata,
+          healed: false,
+          error: detail,
+          effect: metadata.effect ?? step.effect,
+        });
+      }
+      endStep(false, clock.now() - stepStart, false, performedAction?.tier);
       throw err; // unexpected — propagate to runFlow's harness-error handler
     }
   }
@@ -2925,6 +2998,7 @@ async function runFlowImpl(
     screenshotPaths: [],
     shotIndex: { n: 0 },
     settleMs: opts.config.timeouts.settle_ms,
+    actionTimeoutMs: opts.config.timeouts.action_ms,
     ...(cacheOptionsFromConfig(opts.config.cache)
       ? { cache: cacheOptionsFromConfig(opts.config.cache) }
       : {}),
@@ -3241,7 +3315,7 @@ async function runFlowImpl(
     // --- (5.4) act on L4 advisor verdicts (Phase 4): heal-write (only with a validated basis from
     // a deeper acting tier) / materialize an `intent_changed` proposed patch. `bug`/`flake` never
     // write. This NEVER changes the run verdict (the step already failed). ---
-    await processAdvisoryVerdicts(state, runDir, session, fs);
+    await processAdvisoryVerdicts(state, runDir, fs);
 
     // --- (5.5) persist learned/healed recipes (auto mode only; frozen/no-write never write) ---
     // Heals are written even when a later step/assertion failed (the recipe is still valid); a
@@ -3289,7 +3363,7 @@ async function runFlowImpl(
     if (err && typeof err === "object" && "providerCleanup" in err) cleanupFailure = err;
     // connect() or a fatal harness error → verdict `error` (not a flow `failed`).
     const detail = err instanceof Error ? err.message : String(err);
-    state.runError = state.runError ?? `connect/harness error: ${detail}`;
+    if (!state.inconclusiveReason) state.runError ??= `connect/harness error: ${detail}`;
   } finally {
     // Ordinary flow failure still needs its hook. Cancellation fences new hook mutations;
     // RunControl owns bounded driver cleanup on that path.
@@ -3641,44 +3715,15 @@ function collectImportStepCollisions(graph: ImportGraph): ImportStepCollision[] 
   return collisions;
 }
 
-/**
- * Act on the captured L4 advisor verdicts (Phase 4). `heal` writes the advisor's recipe to the lock
- * ONLY when a validated `signatureBasis` from a deeper ACTING tier is available (otherwise the
- * write is speculative — the advisor never acted — so it is recorded but skipped). `intent_changed`
- * materializes TWO artifacts under `<runDir>/proposed-patches/`: the primary human-readable
- * `<stepId>.patch` (referenced by `summary.proposed_patch_path`) and a structured `<stepId>.json`
- * sidecar. `bug`/`flake` never write. None of this changes the run verdict (the step already failed).
- */
+/** Store intent-change proposals from non-acting advisor verdicts. */
 async function processAdvisoryVerdicts(
   state: RunState,
   runDir: { proposedPatchesDir: string },
-  session: LockSession | undefined,
   fs: FileSystemPort,
 ): Promise<void> {
   for (const adv of state.advisorySteps) {
     try {
-      // Fix 3 — a synthetic `:repair:` step never earns a persisted heal recipe either (its id is a
-      // throwaway; a warm run would never look it up). Its `intent_changed` patch is still emitted
-      // below (a human-readable diagnosis is harmless), but no lock write is keyed to a repair id.
-      if (
-        adv.verdict.kind === "heal" &&
-        adv.signatureBasis &&
-        session &&
-        !isSyntheticRepairStepId(adv.step.id)
-      ) {
-        // Speculative heal write: synthesize a durable resolution from the advisor's recipe gated
-        // on the validated basis. (Today the advisor tier never carries a signatureBasis, so this
-        // path is dormant — the verdict is recorded but no lock write happens, per spec.)
-        const healExec: StepExecution = {
-          ok: false,
-          tier: "L4",
-          escalate: false,
-          durableSelector: adv.verdict.recipe.selector,
-          strategy: adv.verdict.recipe.strategy,
-          signatureBasis: adv.signatureBasis,
-        };
-        session.recordResolution(adv.step, healExec, { resolvedAtL0: false });
-      } else if (adv.verdict.kind === "intent_changed") {
+      if (adv.verdict.kind === "intent_changed") {
         // The `.patch` is the PRIMARY artifact (`proposed_patch_path` points at it); the `.json` is
         // a structured sidecar. v0 patch body is a human-readable diagnosis (no machine diff yet).
         const patchPath = `${runDir.proposedPatchesDir}/${adv.step.id}.patch`;
@@ -3693,10 +3738,8 @@ async function processAdvisoryVerdicts(
         await fs.writeTextFile(patchPath, intentChangedPatchBody(adv.step, adv.verdict));
         if (state.proposedPatchPath === null) state.proposedPatchPath = patchPath;
       }
-      // `bug` / `flake`: never write (PLAN.md §5 Phase 4 / PROPOSAL "Advisory verdict").
     } catch {
-      // Materializing a proposed patch / speculative heal write is best-effort — never let it turn
-      // a failed run into a harness error.
+      // A failed proposal write leaves the existing run verdict intact.
     }
   }
 }

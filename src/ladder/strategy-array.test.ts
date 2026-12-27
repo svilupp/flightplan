@@ -97,14 +97,14 @@ describe("testid derivation from enriched DOM attributes (Phase 7 Change 3a)", (
       name: "Save",
       attributes: { "data-test": "save-btn" },
     });
-    expect(testidSelectorForElement(dataTest)).toBe("[data-testid='save-btn']");
+    expect(testidSelectorForElement(dataTest)).toBe("[data-test='save-btn']");
     const dataQa = makeInteractiveElement({
       ref: "e2",
       role: "button",
       name: "Save",
       attributes: { "data-qa": "save-qa" },
     });
-    expect(testidSelectorForElement(dataQa)).toBe("[data-testid='save-qa']");
+    expect(testidSelectorForElement(dataQa)).toBe("[data-qa='save-qa']");
   });
 
   test("no testid attribute → not derivable (falls to role_name); synthetic selector never consulted", () => {

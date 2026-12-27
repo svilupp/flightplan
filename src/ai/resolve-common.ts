@@ -23,6 +23,8 @@ import type {
 import { buildHandoff, durableSelectorForElement, strategyForElement } from "../ladder/index.ts";
 import { actionVerbForStep, buildBatchStep } from "../ladder/l1.ts";
 import { capturePageSignature } from "../ladder/page-signature.ts";
+import { resolveSelectorToElement } from "../ladder/revalidate.ts";
+import { buildStrategyArray, confirmedSelectors } from "../ladder/strategy-array.ts";
 import type { LadderTier } from "../ladder/types.ts";
 
 /** The NL query text used for fuzzy matching + the model prompt. */
@@ -286,7 +288,19 @@ export async function actOnPick(
   },
 ): Promise<StepExecution> {
   const { tier, chosen, elements, ranked, signatureBasis, intentText, action } = args;
-  const element = elements.find((e) => e.ref === chosen.ref);
+  const resolved = resolveSelectorToElement(chosen.selector, elements);
+  const element = chosen.ref ? elements.find((e) => e.ref === chosen.ref) : resolved;
+  if (!chosen.ref && !resolved && elements.length > 0) {
+    return {
+      ...escalateExecution(tier, {
+        ranked,
+        intentText,
+        action,
+        error: "AI choice no longer identifies one element",
+      }),
+      dispatchState: "not_dispatched",
+    };
+  }
 
   // Discriminating durable-selector context (icon-editor COLD persistence, Fix 1). Pass the snapshot's
   // interactive elements as SIBLINGS *and* the author-declared attribute-hook names (`[resolve]
@@ -315,10 +329,12 @@ export async function actOnPick(
   // FIRST same-role element and return before the ref is ever tried (the candidate-ordering bug).
   // `chosen.selector` stays as the fallback for a somehow-unresolvable/stale ref; when there is no
   // ref at all we emit just the selector (never `ref:undefined`).
-  const selectors = chosen.ref ? [`ref:${chosen.ref}`, chosen.selector] : [chosen.selector];
+  const selectors = chosen.ref ? [`ref:${chosen.ref}`] : [chosen.selector];
+  if (chosen.ref && resolved?.ref === chosen.ref && !chosen.selector.startsWith("ref:"))
+    selectors.push(chosen.selector);
   const batchStep = buildBatchStep(step, action, selectors);
   const dispatched = await dispatchResolved(
-    ctx.driver,
+    ctx,
     [batchStep],
     { onFail: "stop" },
     {
@@ -331,7 +347,7 @@ export async function actOnPick(
     !!sr &&
     sr.success &&
     sr.outcomeStatus !== "ambiguous" &&
-    dispatched.dispatchState !== "not_dispatched";
+    dispatched.dispatchState === "dispatched";
   if (!succeeded) {
     const exec: StepExecution = {
       ok: false,
@@ -384,6 +400,15 @@ export async function actOnPick(
     strategy,
     durableSelector,
     candidates: ranked,
+    confirmedStrategies: element
+      ? confirmedSelectors(
+          [{ selector: durableSelector, strategy }, ...buildStrategyArray(element, action)],
+          element,
+          elements,
+        )
+          .filter(({ selector }) => !selector.startsWith("ref:"))
+          .map(({ selector, strategy }) => ({ selector, kind: strategy }))
+      : [],
     escalate: false,
     dispatchState: dispatched.dispatchState,
     retrySafe: dispatched.retrySafe,
@@ -417,6 +442,7 @@ export function escalateExecution(
     tier,
     candidates: args.ranked,
     escalate: true,
+    dispatchState: "not_dispatched",
     handoff: buildHandoff({ intent: args.intentText, action: args.action, ranked: args.ranked }),
     error: args.error,
   };

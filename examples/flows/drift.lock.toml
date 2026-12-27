@@ -1,11 +1,11 @@
 version = 2
 source = "examples/flows/drift.toml"
-source_hash = "sha256:bdfc0bd604f28a4d93bd71f5ef6bab7764949fa737ab0885c4ec1e9106ed4a55"
+source_hash = "sha256:4a4006660b626182c5d0b7c5b2761acd759e0fb3e1f76777b72bb98ff3bdd7d3"
 description = "Create an order on the drift fixture and assert the deterministic result"
 
 [[targets]]
 step = "create_order"
-target = "the primary create-order call to action"
+target = "the Create order call to action"
 last_seen = "2026-07-03T16:26:20.527Z"
 
 [targets.match]

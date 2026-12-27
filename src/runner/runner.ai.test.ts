@@ -378,7 +378,7 @@ description = "ai_pick pin"
 [[steps]]
 id = "act"
 do = "ai_pick"
-target = "Primary action"
+target = "the Primary action button"
 `;
 
   function pickSnapshot() {
@@ -806,7 +806,7 @@ description = "ai_pick pin via JEV"
 [[steps]]
 id = "act"
 do = "ai_pick"
-target = "Primary action"
+target = "the Primary action button"
 `;
     const { flowPath, outDir } = await writeFlow(AIPICK_FLOW);
     const lockPath = flowPath.replace(/\.toml$/i, ".lock.toml");

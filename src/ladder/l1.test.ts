@@ -213,11 +213,8 @@ describe("L1 — role verification for scoped_text (risk #8)", () => {
     d.setBatchResult(makeBatchResult([makeStepResult({ success: true })]));
 
     const r = await resolveL1(clickStep({ target: "Create order" }), ctxFor(d));
-    // The selectors we send must NOT contain a text: selector for the code element.
-    const batchCall = d.callsTo("batch")[0];
-    const sentStep = (batchCall!.args[0] as Array<{ selector: string[] }>)[0];
-    const sentSelectors = sentStep?.selector ?? [];
-    expect(sentSelectors.some((s) => s === "text:Create order")).toBe(false);
+    // Neither the non-interactive exact match nor the unrelated button authorizes input.
+    expect(d.callsTo("batch")).toHaveLength(0);
     // And no candidate should be the code element.
     expect(r.candidates?.some((c) => c.role === "code")).toBe(false);
   });
@@ -403,7 +400,7 @@ describe("L1 — ambiguity veto is gated on the WINNING element", () => {
     expect(r.escalate).toBe(true);
   });
 
-  test("(c) testid winner bypasses the veto even amid a close cluster (unchanged)", async () => {
+  test("(c) an authored testid resolves two equal names", async () => {
     const d = new MockDriver();
     d.setSnapshot(
       makeSnapshot({
@@ -425,7 +422,10 @@ describe("L1 — ambiguity veto is gated on the WINNING element", () => {
     // A testid is DOM-unique by construction → an exact match, never ambiguous.
     d.setBatchResult(makeSuccessBatch("[data-testid='continue-primary']"));
 
-    const r = await resolveL1(clickStep({ target: "Continue" }), ctxFor(d));
+    const r = await resolveL1(
+      clickStep({ target: ["[data-testid='continue-primary']", "Continue"] }),
+      ctxFor(d),
+    );
     expect(r.ok).toBe(true);
     expect(r.escalate).toBe(false);
     expect(r.strategy).toBe("testid");
@@ -520,13 +520,13 @@ describe("L1 — iframe mis-resolution guard", () => {
       makeSnapshot({
         interactiveElements: [
           // The look-alike parent — NOT the iframe submit button, but ranks for the NL intent.
-          makeInteractiveElement({ ref: "e6", role: "button", name: "Fill Iframe Form" }),
+          makeInteractiveElement({ ref: "e6", role: "button", name: "Submit" }),
         ],
       }),
     );
-    d.setResolveAll([makeRankedCandidate({ ref: "e6", role: "button", name: "Fill Iframe Form" })]);
+    d.setResolveAll([makeRankedCandidate({ ref: "e6", role: "button", name: "Submit" })]);
     // If the guard failed to fire, the batch would "succeed" on the look-alike (silent false positive).
-    d.setBatchResult(makeSuccessBatch("role:button:Fill Iframe Form"));
+    d.setBatchResult(makeSuccessBatch("role:button:Submit"));
     return d;
   }
 

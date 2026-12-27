@@ -37,7 +37,7 @@ url = "${inputs.base_url}/drift?variant=${inputs.variant}"
 id = "create_order"
 do = "click"
 effect = "at_most_once"
-target = ["[data-testid='create-order']", "the primary create-order call to action"]
+target = ["[data-testid='create-order']", "the Create order call to action"]
 
 [[steps.assert]]
 type = "visible"

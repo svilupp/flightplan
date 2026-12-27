@@ -69,6 +69,7 @@ import type { AssertionResult, ConditionOpts } from "./types.ts";
 /** What a single evaluation attempt yields: pass/fail + a per-attempt message. */
 interface Probe {
   pass: boolean;
+  unknown?: boolean;
   /** Observed-state message, recomputed each poll; surfaced on timeout. */
   message: string;
 }
@@ -114,7 +115,7 @@ async function poll(
 
   const check = async (): Promise<Probe> => {
     // A zero timeout is a single observation, used by inspection without polling.
-    if (timeoutMs === 0) return probe(makeSnapshotSource(driver));
+    if (timeoutMs === 0) return probe(opts.snapshot ?? makeSnapshotSource(driver));
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired: Probe = {
       pass: false,
@@ -166,6 +167,7 @@ async function poll(
     return {
       type,
       pass,
+      ...(last.unknown ? { outcome: "unknown" as const } : {}),
       message: pass ? last.message : `${last.message} (timed out after ${timeoutMs}ms)`,
       durationMs: clock.now() - start,
       when: "after", // overwritten by the engine with the resolved phase
@@ -628,14 +630,18 @@ export function pageState(
     } catch {
       observed = undefined;
     }
-    const pass =
+    const value =
       expected === "dialog"
-        ? observed?.dialogOpen === true
+        ? observed?.dialogOpen
         : expected === "menu"
-          ? observed?.menuOpen === true
-          : (observed?.popupCount ?? 0) > 0;
+          ? observed?.menuOpen
+          : observed?.popupCount === undefined
+            ? undefined
+            : observed.popupCount > 0;
+    const pass = value === true;
     return {
       pass,
+      unknown: value === undefined,
       message: pass ? `page state ${expected} holds` : `page state ${expected} was not observed`,
     };
   });
@@ -676,6 +682,7 @@ export function transition(
     const ok = beforeValue !== undefined && currentValue !== beforeValue;
     return {
       pass: ok,
+      unknown: beforeValue === undefined,
       message: ok
         ? `${kind} observed (${String(beforeValue)} → ${String(currentValue)})`
         : `${kind} not observed (before=${String(beforeValue)}, current=${String(currentValue)})`,

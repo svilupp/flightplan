@@ -269,7 +269,7 @@ describe("orchestrator — dispatch boundary", () => {
 });
 
 describe("orchestrator — auto-repair (Phase 5, Unit D) wires between L1 and the AI climb", () => {
-  test("covered → overlay dismissed + retry resolves at L1; AI never consulted", async () => {
+  test("transient cover clears and retry resolves at L1; AI never consulted", async () => {
     const d = ranksTo(new MockDriver(), "Create order");
     d.setSnapshot(snapshotWith("Create order"));
     d.enqueueBatchResult(
@@ -284,11 +284,17 @@ describe("orchestrator — auto-repair (Phase 5, Unit D) wires between L1 and th
         return { ...prior, tier: "L2", ok: true, escalate: false };
       },
     };
-    const { execution, attempts } = await resolveStep(clickStep(), { driver: d, now: () => 0, ai });
+    const { execution, attempts } = await resolveStep(clickStep(), {
+      driver: d,
+      now: () => 0,
+      sleep: async () => {},
+      ai,
+    });
     expect(execution.ok).toBe(true);
     expect(execution.tier).toBe("L1");
     expect(l2Called).toBe(false);
-    expect(d.callsTo("press").some((c) => c.args[0] === "Escape")).toBe(true);
+    expect(d.callsTo("press")).toHaveLength(0);
+    expect(d.callsTo("click")).toHaveLength(0);
     // the repair retry is surfaced as an extra L1 resolution_attempt carrying a repair: note.
     expect(attempts.some((a) => a.note?.startsWith("repair:covered"))).toBe(true);
     expect(attempts.map((a) => a.tier)).toEqual(["L0", "L1", "L1"]);

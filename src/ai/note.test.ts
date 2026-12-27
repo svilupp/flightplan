@@ -200,8 +200,8 @@ describe("L2 resolver — note confidence gate (PLAN_v003 §6 v003-4)", () => {
       makeRankedCandidate({ ref: "e2", role: "button", name: "Save draft", score: 0.8 }),
     ]);
     d.setSignature("http://x/save|sig");
-    // L1 now vetoes the close Save/Save draft ranking before dispatch, so only L2 consumes a
-    // scripted browser result.
+    // The exact Save button is initially non-actionable, so the L2 pick supplies the result.
+    d.enqueueBatchResult(makeFailureBatch("hidden"));
     d.enqueueBatchResult(makeSuccessBatch("role:button:Save draft")); // L2 acts
 
     const { fn } = makeFakeGenerate([

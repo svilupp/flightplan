@@ -31,6 +31,7 @@ import {
   makeSuccessBatch,
 } from "../driver/index.ts";
 import { computeSourceHash } from "../flow/index.ts";
+import { describeBoundTarget } from "../flow/normalize-target.ts";
 import { emptyLock, loadLockFile, writeLockFile } from "../lock/index.ts";
 import { REDACTED } from "../redaction/index.ts";
 import { FakeSink } from "../telemetry/index.ts";
@@ -665,7 +666,7 @@ url = "http://localhost:3000/app"
 [[steps]]
 id = "act"
 do = "click"
-target = ["text:Primary", "click primary"]
+target = ["text:Primary", "the Primary button"]
 `;
 
   function appSnapshot() {
@@ -841,7 +842,7 @@ description = "login setup"
 [[steps]]
 id = "do_login"
 do = "click"
-target = ["text:Login", "click login"]
+target = ["text:Login", "the login button"]
 `;
   const LOGOUT_MODULE = `
 version = 1
@@ -865,7 +866,7 @@ teardown = "./logout.toml"
 [[steps]]
 id = "act"
 do = "click"
-target = ["text:Primary", "click primary"]
+target = ["text:Primary", "the Primary button"]
 `;
 
   function hooksSnapshot() {
@@ -883,7 +884,7 @@ target = ["text:Primary", "click primary"]
     const lock = emptyLock("auth.login", computeSourceHash(LOGIN_MODULE), "login setup");
     lock.targets.push({
       step: "do_login",
-      target: "the login button",
+      target: describeBoundTarget(["text:Login", "the login button"])!,
       match: { url_glob: "http://localhost:3000/*", sig: "text:STALE|aaa;struct:/x|bbb" },
       selector: "role:button:OldLogin",
       strategy: "role_name",
@@ -968,7 +969,7 @@ description = "shared module"
 [[steps]]
 id = "shared"
 do = "click"
-target = ["text:Primary", "click primary"]
+target = ["text:Primary", "the Primary button"]
 `;
     const ROOT = `
 version = 1
@@ -980,7 +981,7 @@ imports = "./mod.toml"
 [[steps]]
 id = "shared"
 do = "click"
-target = ["text:Primary", "click primary"]
+target = ["text:Primary", "the Primary button"]
 `;
     const { outDir, pathOf } = await writeFiles({ "flow.toml": ROOT, "mod.toml": MODULE });
 
@@ -1061,7 +1062,7 @@ imports = ["./a.toml", "./b.toml"]
 [[steps]]
 id = "act"
 do = "click"
-target = ["text:Primary", "click primary"]
+target = ["text:Primary", "the Primary button"]
 `;
     const { outDir, pathOf } = await writeFiles({
       "flow.toml": ROOT,

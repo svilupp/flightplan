@@ -74,6 +74,7 @@ const StrategyEntrySchema = z
     kind: StrategySchema,
     selector: z.string(),
     greens: z.number().int().nonnegative(),
+    ai_chosen: z.literal(true).optional(),
     last_ok: z.string().optional(),
     last_drift: z.string().optional(),
   })

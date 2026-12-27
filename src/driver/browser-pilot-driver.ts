@@ -257,10 +257,10 @@ function acquireWithinContext(
   });
 }
 
-/**
- * The real driver. Construct with optional dialog policy, then `connect(cfg)` → `page()` →
- * page ops → `teardown()`.
- */
+/** Socket selection failed before the driver attempted to send a frame. */
+export class EmitPreflightError extends Error {}
+
+/** Connect to a page and own its cleanup through `teardown()`. */
 export class BrowserPilotDriver implements Driver {
   private readonly jevEvidenceChecks = new WeakMap<JevVisualEvidence, () => Promise<boolean>>();
 
@@ -1138,6 +1138,33 @@ export class BrowserPilotDriver implements Driver {
     }
     const result = await page.batch(settled, effective);
     const normalized = normalizeBatchResult(result);
+    // BP 0.8 can exhaust the CDP action deadline before returning the last actionability
+    // check. Recover the cover for diagnostics with a read, after input has been refused.
+    const rejected = normalized.steps[0];
+    if (
+      settled.length === 1 &&
+      rejected?.dispatchState === "not_dispatched" &&
+      rejected.error === "Action deadline exceeded before dispatch" &&
+      page.getCurrentFrame() === null
+    ) {
+      const value = settled[0]?.selector;
+      const selector = typeof value === "string" ? value : value?.[0];
+      if (selector) {
+        const diagnostic = await page.diagnose(selector).catch(() => undefined);
+        const cover =
+          diagnostic && "interactivity" in diagnostic
+            ? diagnostic.interactivity.coveringElement
+            : undefined;
+        if (cover) {
+          rejected.failureReason = "covered";
+          rejected.coveringElement = {
+            tag: cover.tagName,
+            ...(cover.id ? { id: cover.id } : {}),
+            ...(cover.className ? { className: cover.className } : {}),
+          };
+        }
+      }
+    }
     if (this.dialogFailure) {
       const failure = this.dialogFailure;
       this.dialogFailure = undefined;
@@ -1273,22 +1300,26 @@ export class BrowserPilotDriver implements Driver {
   /**
    * Delegate to browser-pilot's `page.emitMessage` (>=0.2.0). Feature-detected: a `Page` from an
    * older browser-pilot lacks `emitMessage`, and this throws a clear upgrade error rather than
-   * silently misbehaving — the pin's `TODO` marks where this stops being purely defensive. Any bp
-   * throw (ambiguous-socket `EmitTargetError`, an `awaitReply` timeout) propagates as-is; the
-   * runner's `emit` case catches it and maps it to a normal step failure, not an infra error.
+   * silently misbehaving. Only a socket-selection error proves that the send never started.
    */
   async emitCommand(opts: EmitCommandOptions): Promise<EmitCommandResult> {
     const page = this.requirePage() as Page & {
       emitMessage?(payload: string, options?: BpEmitWsOptions): Promise<EmitCommandResult>;
     };
     if (typeof page.emitMessage !== "function") {
-      throw new Error(
+      throw new EmitPreflightError(
         "emit step requires browser-pilot >=0.2.0 (page.emitMessage is not available on the " +
           "connected browser-pilot Page) — upgrade the pinned browser-pilot dependency.",
       );
     }
     const { channel: _channel, payload, ...wsOpts } = opts;
-    return page.emitMessage(payload, wsOpts);
+    try {
+      return await page.emitMessage(payload, wsOpts);
+    } catch (err) {
+      if (err instanceof Error && err.name === "EmitTargetError")
+        throw new EmitPreflightError(err.message, { cause: err });
+      throw err;
+    }
   }
 
   // --- WebMCP tool invocation ---
@@ -1423,38 +1454,54 @@ export class BrowserPilotDriver implements Driver {
     };
     const previousFrame = this.frameSelector;
     if (opts.frame !== undefined) {
-      const entered = await page.switchToFrame(opts.frame, { optional: true });
-      if (!entered) {
+      try {
+        if (!(await page.switchToFrame(opts.frame, { optional: true })))
+          return {
+            ok: false,
+            error: `evalInFrame: could not enter frame (${opts.frame})`,
+            phase: "frame",
+          };
+        this.frameSelector = opts.frame;
+      } catch (err) {
         return {
           ok: false,
-          error: `evalInFrame: could not enter frame (${opts.frame})`,
+          error: err instanceof Error ? err.message : String(err),
           phase: "frame",
         };
       }
-      this.frameSelector = opts.frame;
     }
+    let result: EvalResult;
     try {
       const argsJson = JSON.stringify(opts.args ?? {});
       const wrapped = `(async function (args) {\n${opts.script}\n})(${argsJson})`;
       const value = await page.evaluate(wrapped);
-      return { ok: true, value };
+      result = { ok: true, value };
     } catch (err) {
-      return {
+      result = {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
         phase: "script",
       };
-    } finally {
-      if (opts.frame !== undefined) {
+    }
+    if (opts.frame !== undefined) {
+      try {
         if (previousFrame !== undefined) {
-          await page.switchToFrame(previousFrame, { optional: true });
-          this.frameSelector = previousFrame;
+          if (!(await page.switchToFrame(previousFrame, { optional: true })))
+            throw new Error("Previous frame is no longer available");
         } else {
           await page.switchToMain();
-          this.frameSelector = undefined;
         }
+        this.frameSelector = previousFrame;
+      } catch (err) {
+        return {
+          ok: false,
+          phase: "restore",
+          dispatchState: result.ok ? "dispatched" : "uncertain",
+          error: `Could not restore frame: ${err instanceof Error ? err.message : String(err)}`,
+        };
       }
     }
+    return result;
   }
 
   // --- evaluate (bare escape-hatch JS expression) ---
@@ -1690,9 +1737,11 @@ export class BrowserPilotDriver implements Driver {
     if (opts?.mode === "structure") {
       // Layer 2: forward `[cache] ignore_regions` as browser-pilot's structural `maskSelectors`,
       // so a masked subtree is excluded from the struct hash too (matches the masked-text side).
-      return opts.maskSelectors && opts.maskSelectors.length > 0
-        ? bpCaptureStructureSignature(page, { maskSelectors: opts.maskSelectors })
-        : bpCaptureStructureSignature(page);
+      const mask = opts.maskSelectors?.length ? { maskSelectors: opts.maskSelectors } : undefined;
+      // A second snapshot would replace the refs the caller just approved.
+      return opts.snapshot
+        ? bpCaptureStructureSignature(opts.snapshot, mask)
+        : bpCaptureStructureSignature(page, mask);
     }
     return bpCaptureStateSignature(page);
   }

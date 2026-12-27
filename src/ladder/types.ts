@@ -206,6 +206,12 @@ export interface StepExecution {
   strategy?: Strategy | null;
   durableSelector?: string;
   candidates?: RankedCandidate[];
+  /** Target approved before input, used for deterministic repair. */
+  approvedTarget?: StrategyCandidate;
+  /** Deadline shared with a retry after a definitively pre-input cover failure. */
+  actionDeadline?: number;
+  /** Durable selectors verified against the approved element before input. */
+  confirmedStrategies?: PortfolioVerdict[];
   failureReason?: FailureReason;
   coveringElement?: CoveringElement;
   handoff?: L2Handoff;
@@ -288,6 +294,8 @@ export type Resolution = StepExecution;
  * gate. In Phase 2 this is a forward-compat shape only; nothing populates it yet.
  */
 export interface CachedRecipe {
+  /** Resolved author description at the time of learning. */
+  target?: string;
   /** A re-resolvable selector string (never `ref:eN`). The portfolio winner's selector. */
   selector: string;
   /** The strategy that selector represents. */
@@ -373,6 +381,9 @@ export interface ResolveContext {
   ai?: AiHooks;
   currentUrl?: string;
   now?: () => number;
+  actionTimeoutMs?: number;
+  /** One-shot postcondition observation at the input boundary. */
+  beforeInput?: () => Promise<void>;
   sleep?: (ms: number) => Promise<void>;
   /**
    * L0 cache-hit quality tuning from `[cache]` config (Layer 2). Threaded into the page-signature
