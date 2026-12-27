@@ -11,6 +11,7 @@ let driver: BrowserPilotDriver;
 beforeAll(async () => {
   if (!enabled) return;
   server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch: (request) =>
       new Response(renderRecipeFixture(new URL(request.url)), {

@@ -18,6 +18,7 @@ let browserURL = process.env.FLIGHTPLAN_BROWSER_URL ?? "";
 beforeAll(async () => {
   if (!enabled) return;
   server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch: (req) =>
       new Response(renderJevFixture(new URL(req.url)), {
