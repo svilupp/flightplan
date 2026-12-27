@@ -24,4 +24,5 @@ if [ "$#" -eq 0 ]; then
 fi
 
 node scripts/build.mjs # signals.integration runs the built CLI
-sh scripts/run-quiet "Browser tests" -- bun test "$@"
+# Print the counts: these suites skip without the flags above, and a silent skip would look green.
+bun test "$@"
