@@ -146,121 +146,60 @@ secret = true
     }
   });
 
-  test("rejects a result assertion without a predicate", () => {
-    const bad = `
-version = 1
-kind = "flow"
-id = "x"
-description = "d"
-[[steps]]
-id = "call"
-do = "webmcp_call"
-tool = "orders.lookup"
+  const header = 'version = 1\nkind = "flow"\nid = "x"\ndescription = "d"\n';
+  const click = '[[steps]]\nid = "s1"\ndo = "click"\ntarget = "btn"\n[[steps.assert]]\n';
 
-[[steps.assert]]
-type = "result"
-path = "order.id"
-`;
-    expect(() => parseFlowFile(bad, "bad-result.toml")).toThrow(FlowValidationError);
-  });
-
-  test("rejects an unsupported `do`", () => {
-    const bad = `
-version = 1
-kind = "flow"
-id = "x"
-description = "d"
-[[steps]]
-id = "s1"
-do = "teleport"
-`;
-    expect(() => parseFlowFile(bad, "bad.toml")).toThrow(FlowValidationError);
-  });
-
-  test("rejects goto missing url", () => {
-    const bad = `
-version = 1
-kind = "flow"
-id = "x"
-description = "d"
-[[steps]]
-id = "s1"
-do = "goto"
-`;
-    expect(() => parseFlowFile(bad, "bad.toml")).toThrow(FlowValidationError);
-  });
-
-  test("rejects fill missing value", () => {
-    const bad = `
-version = 1
-kind = "flow"
-id = "x"
-description = "d"
-[[steps]]
-id = "s1"
-do = "fill"
-target = "field"
-`;
-    expect(() => parseFlowFile(bad, "bad.toml")).toThrow(FlowValidationError);
-  });
-
-  test("rejects ai_judge carrying a threshold (strict object)", () => {
-    const bad = `
-version = 1
-kind = "flow"
-id = "x"
-description = "d"
-[[steps]]
-id = "s1"
-do = "click"
-target = "btn"
-[[steps.assert]]
-type = "ai_judge"
-prompt = "ok?"
-inputs = ["screenshot"]
-threshold = 0.8
-`;
-    expect(() => parseFlowFile(bad, "bad.toml")).toThrow(FlowValidationError);
-  });
-
-  test("rejects an unsupported assert type", () => {
-    const bad = `
-version = 1
-kind = "flow"
-id = "x"
-description = "d"
-[[steps]]
-id = "s1"
-do = "click"
-target = "btn"
-[[steps.assert]]
-type = "screenshot_matches"
-`;
-    expect(() => parseFlowFile(bad, "bad.toml")).toThrow(FlowValidationError);
-  });
-
-  test("rejects a flow with the wrong kind", () => {
-    const bad = `
-version = 1
-kind = "config"
-id = "x"
-description = "d"
-[[steps]]
-id = "s1"
-do = "wait"
-ms = 1
-`;
-    expect(() => parseFlowFile(bad, "bad.toml")).toThrow(FlowValidationError);
-  });
-
-  test("rejects a flow with no steps", () => {
-    const bad = `
-version = 1
-kind = "flow"
-id = "x"
-description = "d"
-`;
-    expect(() => parseFlowFile(bad, "bad.toml")).toThrow(FlowValidationError);
+  // `at` is where the only reported issue sits, so an unrelated mistake cannot satisfy a row.
+  test.each([
+    {
+      name: "a result assertion without a predicate",
+      source: `${header}[[steps]]\nid = "s1"\ndo = "webmcp_call"\ntool = "orders.lookup"\n[[steps.assert]]\ntype = "result"\npath = "order.id"\n`,
+      at: "steps.0.assert.0.equals",
+    },
+    {
+      name: "an unsupported `do`",
+      source: `${header}[[steps]]\nid = "s1"\ndo = "teleport"\n`,
+      at: "steps.0.do",
+    },
+    {
+      name: "goto missing url",
+      source: `${header}[[steps]]\nid = "s1"\ndo = "goto"\n`,
+      at: "steps.0.url",
+    },
+    {
+      name: "fill missing value",
+      source: `${header}[[steps]]\nid = "s1"\ndo = "fill"\ntarget = "field"\n`,
+      at: "steps.0.value",
+    },
+    {
+      name: "ai_judge carrying a threshold (strict object)",
+      source: `${header}${click}type = "ai_judge"\nprompt = "ok?"\ninputs = ["screenshot"]\nthreshold = 0.8\n`,
+      at: "steps.0.assert.0.threshold",
+    },
+    {
+      name: "an unsupported assert type",
+      source: `${header}${click}type = "screenshot_matches"\n`,
+      at: "steps.0.assert.0.type",
+    },
+    {
+      name: "a flow with the wrong kind",
+      source: `${header.replace('"flow"', '"config"')}[[steps]]\nid = "s1"\ndo = "wait"\nms = 1\n`,
+      at: "kind",
+    },
+    { name: "a flow with no steps", source: header, at: "steps" },
+  ])("rejects $name", ({ source, at }) => {
+    let error: unknown;
+    try {
+      parseFlowFile(source, "bad.toml");
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(FlowValidationError);
+    const issues = (error as FlowValidationError).issues as Array<{
+      path: PropertyKey[];
+      keys?: string[];
+    }>;
+    expect(issues.map((issue) => [...issue.path, ...(issue.keys ?? [])].join("."))).toEqual([at]);
   });
 });
 

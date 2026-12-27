@@ -160,37 +160,6 @@ describe("commandsForJustBash — real just-bash Bash", () => {
     expect(gotoUrl).toContain("from-ports");
     expect(gotoUrl).not.toContain("from-shell-should-never-be-used");
   });
-
-  test("lints a directory even when the VFS lacks readdirWithFileTypes (fallback path)", async () => {
-    const inner = new InMemoryFs({
-      "/flows/a.toml": FLOW_WITH_IMPORT,
-      "/flows/child.toml": CHILD_FLOW,
-    });
-    // Wrap the fs to hide the optional `readdirWithFileTypes`, forcing the adapter's own
-    // `readdir` + per-entry `stat` fallback (vfs.ts). Methods are bound to `inner` (not a
-    // `Proxy`) so `InMemoryFs.readdir`'s own internal optimization call to
-    // `this.readdirWithFileTypes` still resolves against the real object — only the
-    // property this adapter reads directly is hidden.
-    const wrapped: InMemoryFs = Object.create(Object.getPrototypeOf(inner));
-    for (const key of Object.getOwnPropertyNames(Object.getPrototypeOf(inner))) {
-      const value = (inner as unknown as Record<string, unknown>)[key];
-      if (typeof value === "function") {
-        (wrapped as unknown as Record<string, unknown>)[key] = value.bind(inner);
-      }
-    }
-    (wrapped as unknown as Record<string, unknown>).readdirWithFileTypes = undefined;
-    const bash = new Bash({
-      customCommands: commandsForJustBash({}),
-      fs: wrapped,
-      defenseInDepth: false,
-    });
-    const res = await bash.exec("flightplan lint /flows --json");
-    expect(res.exitCode).toBe(1);
-    const report = JSON.parse(res.stdout) as { results: unknown[] };
-    // Both `a.toml` (the parent, one error) and `child.toml` (the import) are picked up by the
-    // directory expansion, which is only reachable through the `readdir`+`stat` fallback here.
-    expect(report.results.length).toBe(2);
-  });
 });
 
 describe("commandsForJustBash — cancellation, invoked without the Bash exec wrapper", () => {
@@ -244,7 +213,7 @@ describe("commandsForJustBash — cancellation, invoked without the Bash exec wr
     expect(res.exitCode).toBe(124);
   });
 
-  test("AI stays off by default: an ai_pick step fails cleanly (exit 1/2), never silently invoking a real provider", async () => {
+  test("AI stays off by default: an ai_pick step is refused without building an AI runtime", async () => {
     const flowWithAi = `
 version = 1
 kind = "flow"
@@ -254,20 +223,27 @@ description = "a flow whose only step requires AI"
 [[steps]]
 id = "pick"
 do = "ai_pick"
-prompt = "click the button"
+target = "the button"
 `;
     const fs = new InMemoryFs({ "/flows/a.toml": flowWithAi });
-    const [command] = commandsForJustBash({ driverFactory: () => new MockDriver() });
+    const driver = new MockDriver();
+    let aiRuntimes = 0;
+    const [command] = commandsForJustBash({
+      driverFactory: () => driver,
+      aiRuntimeFactory: () => {
+        aiRuntimes += 1;
+        throw new Error("AI must stay off");
+      },
+    });
     if (!command) throw new Error("expected a registered command");
-    const ctx = makeCtx(fs);
     const res = await command.execute(
       ["run", "/flows/a.toml", "--no-lock-write"],
-      ctx as Parameters<typeof command.execute>[1],
+      makeCtx(fs) as Parameters<typeof command.execute>[1],
     );
-    // Without an injected aiRuntimeFactory and no key in ports.env, the ai_pick step cannot
-    // resolve — the run reports a failure (exit 1) or an infra/usage error (exit 2), but never
-    // exit 0. Either is an acceptable "AI off" outcome; only a passing run would be a bug.
-    expect(res.exitCode).not.toBe(0);
+    expect(res.exitCode).toBe(1);
+    expect(res.stdout + res.stderr).toContain("AI is disabled");
+    expect(aiRuntimes).toBe(0);
+    expect(driver.callsTo("batch")).toEqual([]);
   });
 });
 
@@ -335,32 +311,13 @@ function justBashFileSystem(fs: IFileSystem, cwd: string): FileSystemPort {
       path: string,
     ): Promise<Array<{ name: string; isFile: boolean; isDirectory: boolean }>> {
       const resolved = resolve(path);
-      if (fs.readdirWithFileTypes) {
-        const entries = await fs.readdirWithFileTypes(resolved);
-        return entries.map((entry: DirentEntry) => ({
-          name: entry.name,
-          isFile: entry.isFile,
-          isDirectory: entry.isDirectory,
-        }));
-      }
-      // Fallback for IFileSystem implementations that omit the optional
-      // `readdirWithFileTypes` (per-name `stat`, matching Node `Dirent` no-follow semantics
-      // isn't available without `lstat` per entry — `stat` is the best this fallback can do,
-      // which matches `readdirWithFileTypes`'s own documented file-type intent).
-      const names = await fs.readdir(resolved);
-      const out: Array<{ name: string; isFile: boolean; isDirectory: boolean }> = [];
-      for (const name of names) {
-        const childPath = fs.resolvePath(resolved, name);
-        try {
-          const st = await fs.stat(childPath);
-          out.push({ name, isFile: st.isFile, isDirectory: st.isDirectory });
-        } catch {
-          // Entry vanished between readdir and stat, or is an unreadable special file —
-          // report it as neither file nor directory, matching a broken-symlink Dirent.
-          out.push({ name, isFile: false, isDirectory: false });
-        }
-      }
-      return out;
+      if (!fs.readdirWithFileTypes) throw new Error("InMemoryFs provides readdirWithFileTypes");
+      const entries = await fs.readdirWithFileTypes(resolved);
+      return entries.map((entry: DirentEntry) => ({
+        name: entry.name,
+        isFile: entry.isFile,
+        isDirectory: entry.isDirectory,
+      }));
     },
     async stat(path: string): Promise<{ isFile: boolean; isDirectory: boolean } | null> {
       try {

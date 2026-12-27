@@ -21,6 +21,8 @@ describe("assertion selector inference", () => {
     "button + input",
     "button, input",
     "my-widget.active",
+    'form > input[name = "email"]',
+    "svg > path",
   ])("detects unprefixed CSS evidence in %s", (selector) => {
     expect(looksLikeUnprefixedAssertionSelector(selector)).toBe(true);
   });
@@ -33,6 +35,7 @@ describe("assertion selector inference", () => {
     "search results",
     "my-widget",
     "H1",
+    "Products > Shoes",
     "role:button:Paid",
     "text:center",
     "css:center",

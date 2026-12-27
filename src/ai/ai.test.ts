@@ -100,7 +100,9 @@ describe("L2 resolver — L1 escalates, resolver picks index 0, action succeeds"
     d.enqueueBatchResult(makeSuccessBatch("role:button:Create order")); // L2 acts → succeeds
 
     const sink = new RecordingSink();
-    const { fn } = makeFakeGenerate([{ output: { decision: "pick", index: 0, confidence: 0.9 } }]);
+    const { fn, calls } = makeFakeGenerate([
+      { output: { decision: "pick", index: 0, confidence: 0.9 } },
+    ]);
     const rt = buildRuntime(fn, sink);
 
     const { execution } = await resolveStep(clickStep(), ctxFor(d, rt.hooks));
@@ -113,6 +115,7 @@ describe("L2 resolver — L1 escalates, resolver picks index 0, action succeeds"
     expect(execution.candidates?.length).toBeGreaterThan(0);
     expect(execution.pinnedLabel).toBe("Create order"); // carried for ai_pick labeling
 
+    expect(calls[0]!.timeoutMs).toBe(DEFAULT_TIMEOUT_MS_BY_ROLE.resolver); // no [timeouts] set
     expect(sink.events).toHaveLength(1);
     expect(sink.events[0]!.role).toBe("resolver");
     expect(sink.events[0]!.purpose).toBe("resolve:s1");
@@ -640,27 +643,5 @@ describe("Fix 2 — AI-call escalation is bounded by a configurable per-call tim
 
     expect(calls).toHaveLength(1);
     expect(calls[0]!.timeoutMs).toBe(1234); // the bounded ceiling reached defaultGenerate's AbortSignal
-  });
-
-  test("with no `ai_call_ms`, the bounded role default is used (not unbounded)", async () => {
-    const d = new MockDriver();
-    d.setSnapshot(
-      makeSnapshot({
-        interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Go" })],
-      }),
-    );
-    d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Go" })]);
-    d.setSignature("u|s");
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Go"));
-
-    const sink = new RecordingSink();
-    const { fn, calls } = makeFakeGenerate([
-      { output: { decision: "pick", index: 0, confidence: 0.9 } },
-    ]);
-    const rt = buildRuntime(fn, sink); // no [timeouts]
-
-    await rt.hooks.resolveL2(clickStep({ target: "Go" }), priorL1, ctxFor(d, rt.hooks));
-
-    expect(calls[0]!.timeoutMs).toBe(DEFAULT_TIMEOUT_MS_BY_ROLE.resolver);
   });
 });

@@ -18,22 +18,13 @@
 
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { dirname, resolve } from "node:path";
 
 const SRC_ROOT = resolve(import.meta.dir, "..");
 
-/** Specifiers forbidden anywhere in the reachable graph (exact or prefix match). */
-const FORBIDDEN_EXACT = new Set([
-  "ai",
-  "just-bash",
-  "bun:test",
-  "bun:sqlite",
-  "node:child_process",
-  "node:crypto",
-  "node:fs",
-  "node:fs/promises",
-  "node:path",
-]);
+/** Packages forbidden anywhere in the reachable graph, besides every Node/Bun built-in. */
+const FORBIDDEN_EXACT = new Set(["ai", "just-bash"]);
 const FORBIDDEN_PREFIXES = ["node:", "bun:", "@ai-sdk/", "@openrouter/", "chrome-launcher"];
 
 /** Relative module paths forbidden in the reachable graph (native-CLI-only surface). */
@@ -66,9 +57,8 @@ const LAZY_ONLY_MODULES = new Set([
 ]);
 
 // `import ... from "spec"`, `export ... from "spec"`, `import type ... from "spec"`,
-// `export type ... from "spec"`, and bare `import "spec"` side-effect imports.
-const STATIC_IMPORT_RE =
-  /(?:^|\n)\s*(?:import|export)(?:\s+type)?\s[^;\n]*?from\s+["']([^"']+)["']/g;
+// `export type ... from "spec"` (across lines), and bare `import "spec"` side-effect imports.
+const STATIC_IMPORT_RE = /(?:^|\n)\s*(?:import|export)\s[^;"']*?from\s+["']([^"']+)["']/g;
 const BARE_IMPORT_RE = /(?:^|\n)\s*import\s+["']([^"']+)["']/g;
 // Literal-string dynamic import: `import("literal")`. A variable/template specifier does NOT
 // match this (no closing quote directly inside the parens) — that is the intended lazy escape.
@@ -80,17 +70,21 @@ interface Finding {
 }
 
 function isForbiddenSpecifier(spec: string): boolean {
-  if (FORBIDDEN_EXACT.has(spec)) return true;
+  // `isBuiltin` also recognises the unprefixed forms (`fs`, `path/posix`).
+  if (FORBIDDEN_EXACT.has(spec) || isBuiltin(spec)) return true;
   return FORBIDDEN_PREFIXES.some((p) => spec.startsWith(p));
 }
 
-function extractSpecifiers(source: string): string[] {
-  const specs: string[] = [];
+function extractSpecifiers(raw: string): string[] {
+  // The parser sees every runtime form (quoted names, `require`) and is not fooled by `/*` inside a
+  // string, but drops type-only and unused imports. The regexes keep those.
+  const specs = new Bun.Transpiler({ loader: "ts" }).scanImports(raw).map((found) => found.path);
+  const source = stripComments(raw);
   for (const re of [STATIC_IMPORT_RE, BARE_IMPORT_RE, LITERAL_DYNAMIC_IMPORT_RE]) {
     re.lastIndex = 0;
     let m: RegExpExecArray | null = re.exec(source);
     while (m !== null) {
-      specs.push(m[1]!);
+      if (!specs.includes(m[1]!)) specs.push(m[1]!);
       m = re.exec(source);
     }
   }
@@ -166,7 +160,7 @@ function walk(entryFile: string): Finding[] {
       findings.push({ file: relFile, reason: "bare `process.` token" });
     }
 
-    for (const spec of extractSpecifiers(source)) {
+    for (const spec of extractSpecifiers(raw)) {
       if (isForbiddenSpecifier(spec)) {
         findings.push({ file: relFile, reason: `forbidden specifier "${spec}"` });
         continue;
@@ -192,48 +186,31 @@ function walk(entryFile: string): Finding[] {
 }
 
 describe("worker-portability fitness gate", () => {
-  test("runFlow's (src/runner/runner.ts) static graph is worker-legal", () => {
-    const findings = walk(resolve(SRC_ROOT, "runner/runner.ts"));
-    expect(findings).toEqual([]);
-  });
+  test.each(ENTRIES.map((entry) => entry.slice(SRC_ROOT.length + 1)))(
+    "the static graph of src/%s is worker-legal",
+    (entry) => {
+      expect(walk(resolve(SRC_ROOT, entry))).toEqual([]);
+    },
+  );
 
-  test("lintText's (src/lint/lint.ts) static graph is worker-legal", () => {
-    const findings = walk(resolve(SRC_ROOT, "lint/lint.ts"));
-    expect(findings).toEqual([]);
-  });
-
-  test("src/worker.ts's curated barrel static graph is worker-legal", () => {
-    const findings = walk(resolve(SRC_ROOT, "worker.ts"));
-    expect(findings).toEqual([]);
-  });
-
-  test("src/cli/commands.ts's static graph is worker-legal", () => {
-    const findings = walk(resolve(SRC_ROOT, "cli/commands.ts"));
-    expect(findings).toEqual([]);
-  });
-
-  test("src/shell/index.ts's static graph is worker-legal", () => {
-    const findings = walk(resolve(SRC_ROOT, "shell/index.ts"));
-    expect(findings).toEqual([]);
-  });
-
-  test("ENTRIES covers every worker-legal root", () => {
-    for (const entry of ENTRIES) {
-      expect(walk(entry)).toEqual([]);
-    }
-  });
-
-  test("sanity: the walker actually catches a static node:fs import", () => {
-    // Not a real file — feed the walker a fixture-file-shaped in-memory check via the regex
-    // helpers directly, so this test doesn't need to write a throwaway .ts file to disk.
-    const source = 'import { readFile } from "node:fs/promises";\n';
-    const specs = extractSpecifiers(stripComments(source));
-    expect(specs.some((s) => isForbiddenSpecifier(s))).toBe(true);
+  test.each([
+    'import { readFile } from "node:fs/promises";',
+    'import {\n  readFile,\n  writeFile,\n} from "node:fs";',
+    'export {\n  join,\n} from "node:path";',
+    'import type {\n  Stats,\n} from "fs";',
+    'import { readFile } from "fs/promises";',
+    'import "fs";',
+    'await import("node:fs");',
+    'import { "readFile" as read } from "node:fs"; read();',
+    'require("fs");',
+  ])("sanity: a forbidden import is caught in %j", (source) => {
+    const specs = extractSpecifiers(`const a = 1;\n${source}\n`);
+    expect(specs.filter(isForbiddenSpecifier)).toHaveLength(1);
   });
 
   test("sanity: the walker does not flag a computed-specifier dynamic import", () => {
     const source = 'const spec = "node:fs";\nawait import(spec);\n';
-    const specs = extractSpecifiers(stripComments(source));
+    const specs = extractSpecifiers(source);
     expect(specs).toEqual([]);
   });
 
