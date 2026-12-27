@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.8.0] - 2026-12-27
+
+- Require browser-pilot `^0.11.0`.
+- Retake a page snapshot when the page navigates during the read, instead of ending the flow with an error.
+
 ## [0.7.0] - 2026-12-15
 
 - Keep section labels available to child controls when a browser-pilot snapshot

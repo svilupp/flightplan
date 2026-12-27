@@ -921,4 +921,4 @@ fail with `BP_NAMED_SESSION_UNAVAILABLE` without opening a replacement connectio
 Record a browser demo while a flow runs on a named session. The video command requires
 browser-pilot CLI 0.9.0 or newer. See [record a browser walkthrough](docs/BROWSER_PILOT_INTEGRATION.md#record-a-browser-walkthrough).
 
-Flightplan requires browser-pilot 0.8 or later within the 0.8 release series. See [session ownership, guards and host yield](docs/BROWSER_PILOT_INTEGRATION.md#shared-named-owner).
+Flightplan requires browser-pilot 0.11. See [session ownership, guards and host yield](docs/BROWSER_PILOT_INTEGRATION.md#shared-named-owner).

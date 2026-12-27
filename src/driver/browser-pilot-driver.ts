@@ -994,7 +994,9 @@ export class BrowserPilotDriver implements Driver {
       if (names.length > 0) bpOpts.attributeNames = names;
     }
     const takeSnapshot = (): Promise<PageSnapshot> =>
-      Object.keys(bpOpts).length > 0 ? page.snapshot(bpOpts) : page.snapshot();
+      retrySnapshotConflict(() =>
+        Object.keys(bpOpts).length > 0 ? page.snapshot(bpOpts) : page.snapshot(),
+      );
 
     // FRAME-SAFE SNAPSHOT. browser-pilot's `snapshot()` reads the TOP-document accessibility tree
     // and, as a side effect, invalidates the active frame root — leaving the NEXT in-frame action
@@ -1025,9 +1027,9 @@ export class BrowserPilotDriver implements Driver {
     const mergedNames = dedupeAttributeNames(this.resolveAttributes, opts?.testIdAttributes);
     const effectiveOpts =
       mergedNames.length > 0 ? { ...opts, testIdAttributes: mergedNames } : opts;
-    const ranked = effectiveOpts
-      ? await page.resolveAll(intent, effectiveOpts)
-      : await page.resolveAll(intent);
+    const ranked = await retrySnapshotConflict(() =>
+      effectiveOpts ? page.resolveAll(intent, effectiveOpts) : page.resolveAll(intent),
+    );
     // Map bp's `RankedCandidate` into the driver boundary shape field-for-field so the boundary
     // never leaks bp's type identity (the `_RankedCandidateMatchesBp` guard keeps this total).
     return ranked.map((c) => ({
@@ -1807,4 +1809,21 @@ export function withNavigationDefault(step: Step): Step {
 function firstStepSucceeded(result: BatchResult): boolean {
   const first = result.steps[0];
   return first ? first.success : result.success;
+}
+
+const SNAPSHOT_ATTEMPTS = 3;
+
+/**
+ * browser-pilot rejects a snapshot when the page navigates while it is being read. Reading again
+ * is safe because nothing was dispatched. The error class is not exported, so match its name.
+ */
+async function retrySnapshotConflict<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      const conflict = error instanceof Error && error.name === "SnapshotRefConflict";
+      if (!conflict || attempt === SNAPSHOT_ATTEMPTS) throw error;
+    }
+  }
 }

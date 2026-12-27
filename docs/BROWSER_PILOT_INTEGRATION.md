@@ -427,8 +427,8 @@ Neither helper restores a crashed runner's program counter or provides CLI resta
 
 ## Package compatibility
 
-Flightplan 0.6 requires BP `^0.8.0`, including its named borrowing and typed owner APIs.
-Test a prerelease build with `bun run test:package /absolute/path/browser-pilot-0.8.0.tgz`.
+Flightplan 0.8 requires BP `^0.11.0`, including its named borrowing and typed owner APIs.
+Test a prerelease build with `bun run test:package /absolute/path/browser-pilot-0.11.0.tgz`.
 
 Release BP first, update the consumer lock from the registry, rerun packed API/runtime and
 named-owner fixtures, then release Flightplan.

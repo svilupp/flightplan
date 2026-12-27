@@ -76,6 +76,46 @@ function keyboardFixture(foreground = false, focused = false) {
   return { driver, calls };
 }
 
+describe("snapshot conflicts during navigation", () => {
+  function conflictingDriver(conflicts: number, name = "SnapshotRefConflict") {
+    let reads = 0;
+    const read = async <T>(value: T): Promise<T> => {
+      reads++;
+      if (reads <= conflicts) throw Object.assign(new Error("changed during capture"), { name });
+      return value;
+    };
+    const driver = new BrowserPilotDriver();
+    seedDriver(driver, {}, {
+      getCurrentFrame: () => null,
+      snapshot: () => read({ url: "https://example.test/next" }),
+      resolveAll: () => read([]),
+    } as unknown as Page);
+    return { driver, reads: () => reads };
+  }
+
+  test("snapshot and resolveAll read again after a conflict", async () => {
+    const snapshot = conflictingDriver(2);
+    expect((await snapshot.driver.snapshot()).url).toBe("https://example.test/next");
+    expect(snapshot.reads()).toBe(3);
+
+    const resolve = conflictingDriver(1);
+    expect(await resolve.driver.resolveAll("Save")).toEqual([]);
+    expect(resolve.reads()).toBe(2);
+  });
+
+  test("a page that never settles still reports the conflict", async () => {
+    const { driver, reads } = conflictingDriver(Number.POSITIVE_INFINITY);
+    await expect(driver.snapshot()).rejects.toMatchObject({ name: "SnapshotRefConflict" });
+    expect(reads()).toBe(3);
+  });
+
+  test("other snapshot errors are not retried", async () => {
+    const { driver, reads } = conflictingDriver(1, "CDPError");
+    await expect(driver.snapshot()).rejects.toMatchObject({ name: "CDPError" });
+    expect(reads()).toBe(1);
+  });
+});
+
 test("background attach refuses plain and modified keys without activation or dispatch", async () => {
   const { driver, calls } = keyboardFixture();
   await expect(driver.press("Escape")).rejects.toBeInstanceOf(KeyboardPreflightError);
