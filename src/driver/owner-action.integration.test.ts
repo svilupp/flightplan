@@ -33,6 +33,7 @@ ownerTest(
     const sessionFile = `${sessionDirectory}.json`;
     await mkdir(sessionDirectory, { recursive: true });
     const server = Bun.serve({
+      hostname: "127.0.0.1",
       port: 0,
       fetch: () =>
         new Response(
