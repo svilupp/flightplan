@@ -62,6 +62,20 @@ const SNAP_WITH_BUTTON: PageSnapshot = makeSnapshot({
 });
 
 describe("visible", () => {
+  test("a name such as .NET downloads is not read as CSS", async () => {
+    const d = new MockDriver().setSnapshot(
+      makeSnapshot({
+        interactiveElements: [
+          makeInteractiveElement({ ref: "e1", role: "link", name: ".NET downloads" }),
+        ],
+      }),
+    );
+    const { opts: o } = opts(d, 0);
+    expect((await visible(".NET downloads", o)).pass).toBe(true);
+    // Absence needs an explicit prefix, so a bare name can never pass by accident.
+    await expect(hidden(".NET downloads", o)).rejects.toThrow("explicit selector");
+  });
+
   test("passes when a matching interactive element is present", async () => {
     const d = new MockDriver().setSnapshot(SNAP_WITH_BUTTON);
     const { opts: o } = opts(d);

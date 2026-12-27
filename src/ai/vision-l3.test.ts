@@ -229,6 +229,32 @@ describe("resolveBatchL3 — a malformed / partial batch never acts on an unansw
 // ---------------------------------------------------------------------------
 
 describe("resolveBatchL3 — degrade + escalate", () => {
+  test("an at_most_once first step is resolved alone", async () => {
+    const d = twoIconPage();
+    const { fn, calls } = makeFakeGenerate([
+      { output: { decision: "pick", index: 0, confidence: 0.9 } },
+    ]);
+    const { rt } = buildVisionRuntime(fn, new RecordingSink());
+    const first = { ...clickStep("s1", "save disk icon"), effect: "at_most_once" } as Step;
+    const execs = await resolveBatchL3(rt, [first, clickStep("s2", "trash icon")], ctxFor(d));
+    expect(execs).toHaveLength(1);
+    expect(d.callsTo("batch")).toHaveLength(1);
+    expect(calls).toHaveLength(1); // no shared call was made for the group
+  });
+
+  test("a number the model was not offered is refused", async () => {
+    const d = twoIconPage();
+    // Two rows for e1: the packet offers 0 and 2 only.
+    d.onResolveAll(() =>
+      ["e1", "e1", "e2"].map((ref) => makeRankedCandidate({ ref, role: "button", name: ref })),
+    );
+    const { fn } = makeFakeGenerate([{ output: { decision: "pick", index: 1, confidence: 0.9 } }]);
+    const { rt } = buildVisionRuntime(fn, new RecordingSink());
+    const [exec] = await resolveBatchL3(rt, [clickStep("s1", "save disk icon")], ctxFor(d));
+    expect(exec).toMatchObject({ ok: false, escalate: true });
+    expect(d.callsTo("batch")).toHaveLength(0);
+  });
+
   test("a single-step group degrades to one single-target vision call", async () => {
     const d = twoIconPage();
     d.setScreenshot("SHOT");

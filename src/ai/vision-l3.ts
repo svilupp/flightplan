@@ -93,7 +93,7 @@ async function actOnVisionDecision(
     d.decision !== "pick" ||
     d.index === undefined ||
     (d.confidence ?? 0) < L2_MIN_CONFIDENCE ||
-    !ranked[d.index]
+    !buildCandidatePacket(ranked).some((c) => c.index === d.index) // only offered candidates
   ) {
     return escalateExecution("L3", {
       ranked,
@@ -305,7 +305,9 @@ export async function resolveBatchL3(
 ): Promise<StepExecution[]> {
   if (steps.length === 0) return [];
   // Nothing to batch — a lone target is just a single-target L3 (no wasted multi-target prompt).
-  if (steps.length === 1) return [await resolveL3(rt, steps[0]!, syntheticPrior(), ctx)];
+  // An at_most_once target never shares a batch, so the steps after it wait for their own turn.
+  if (steps.length === 1 || steps[0]!.effect === "at_most_once")
+    return [await resolveL3(rt, steps[0]!, syntheticPrior(), ctx)];
 
   // ONE screenshot for the whole batch (the expensive, shared vision input). Budget: 1 unit.
   rt.budget.noteScreenshot();
@@ -362,7 +364,7 @@ export async function resolveBatchL3(
   const firstPick = byKey?.get(first!.key);
   const results = [
     firstPick
-      ? await actOnVisionDecision(first!.step, ctx, first!.gathered, firstPick)
+      ? await actInBatch(first!.step, ctx, first!.gathered, firstPick)
       : await resolveL3(rt, first!.step, syntheticPrior(), ctx),
   ];
   for (const target of later) {
@@ -373,26 +375,29 @@ export async function resolveBatchL3(
       () => undefined,
     );
     if (!fresh || !pickStillCurrent(target.gathered, fresh, pick.index)) break;
-    let result: StepExecution;
-    try {
-      result = await actOnVisionDecision(target.step, ctx, fresh, pick);
-    } catch (err) {
-      // The input may have been sent. Report that here so the earlier results are not lost.
-      result = {
-        ok: false,
-        tier: "L3",
-        escalate: false,
-        dispatchState: "uncertain",
-        retrySafe: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
+    const result = await actInBatch(target.step, ctx, fresh, pick);
     // A rejected pick was never tried, so the step resolves again on its own turn. A failed try is
     // final here: `escalate: false` keeps the advisor's model call out of the batch.
     if (result.escalate && result.attempts === undefined) break;
     results.push({ ...result, escalate: false });
   }
   return results;
+}
+
+/** Act on a batch pick. If the driver throws, the input may have been sent, so report that. */
+async function actInBatch(...args: Parameters<typeof actOnVisionDecision>): Promise<StepExecution> {
+  try {
+    return await actOnVisionDecision(...args);
+  } catch (err) {
+    return {
+      ok: false,
+      tier: "L3",
+      escalate: false,
+      dispatchState: "uncertain",
+      retrySafe: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /** True when the picked element is still the same control on the same page. */

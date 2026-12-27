@@ -609,6 +609,44 @@ ${(index === 0 ? options.first : options.second) ?? ""}`,
     ]);
   });
 
+  test("two steps that end up with the same id are not batched together", async () => {
+    const { result, clicked } = await runTwo({
+      toml: flow().replace('id = "edit"', 'id = "trash"'),
+    });
+    expect(clicked).toHaveLength(2);
+    expect(result.summary.steps).toHaveLength(2);
+  });
+
+  test("a browser lost after two observe clicks still reports both", async () => {
+    const { result, clicked } = await runTwo({
+      toml: flow({ effect: "observe" }),
+      click: (d, index) => {
+        if (index === 1)
+          d.setDialogPolicy = () => {
+            throw new Error("browser lost");
+          };
+        return makeSuccessBatch(`ref:e${index + 1}`);
+      },
+    });
+    expect(clicked).toEqual(["ref:e1", "ref:e2"]);
+    expect(result.summary.steps.map((s) => [s.stepId, s.dispatchState])).toEqual([
+      ["trash", "dispatched"],
+      ["edit", "dispatched"],
+    ]);
+  });
+
+  test("a driver error during the first batched click is reported as uncertain", async () => {
+    const { result, clicked } = await runTwo({
+      click: () => {
+        throw new Error("browser lost");
+      },
+    });
+    expect(clicked).toEqual(["ref:e1"]);
+    expect(result.summary.steps).toMatchObject([
+      { stepId: "trash", ok: false, dispatchState: "uncertain", retrySafe: false },
+    ]);
+  });
+
   test("a browser lost after three clicks still reports the third click", async () => {
     const toml = `${flow()}\n[[steps]]\nid = "again"\ndo = "click"\ntarget = "pencil icon"\ntier_hint = "vision"\neffect = "idempotent"\n`;
     const { result, clicked } = await runTwo({

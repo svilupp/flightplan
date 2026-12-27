@@ -1779,7 +1779,11 @@ function isVisionBatchable(step: Step): step is Step & { tier_hint: "vision" } {
  */
 function visionBatchRunLength(steps: Step[], start: number): number {
   let end = start;
-  while (end < steps.length && isVisionBatchable(steps[end]!)) end += 1;
+  const ids = new Set<string>(); // results are keyed by id, and input values can make ids equal
+  while (end < steps.length && isVisionBatchable(steps[end]!) && !ids.has(steps[end]!.id)) {
+    ids.add(steps[end]!.id);
+    end += 1;
+  }
   return end - start;
 }
 
@@ -1795,7 +1799,7 @@ function visionBatchRunLength(steps: Step[], start: number): number {
  * counts against it). With no `on_fail` anywhere the loop walks 0..N-1 exactly as before.
  */
 async function executeSteps(...args: ExecuteStepsArgs): Promise<void> {
-  const [steps, , , , , , state] = args;
+  const [steps, , , , , , state, , , , services] = args;
   const batchResults = new Map<string, LadderResult>();
   try {
     await runStepLoop(batchResults, ...args);
@@ -1804,7 +1808,16 @@ async function executeSteps(...args: ExecuteStepsArgs): Promise<void> {
     for (const [id, { execution }] of batchResults) {
       const step = steps.find((s) => s.id === id);
       if (step && mayHaveDispatched(execution.dispatchState))
-        recordStepSummary(state, step, execution.ok, "L3", execution.error, false, 0, execution);
+        recordStepSummary(
+          state,
+          step,
+          execution.ok,
+          "L3",
+          execution.error && services.redactor.redactText(execution.error),
+          false,
+          0,
+          execution,
+        );
     }
   }
 }
@@ -2441,7 +2454,6 @@ async function runStepLoop(
 
       cursor += 1;
     } catch (err) {
-      batchResults.delete(step.id); // this step is recorded below
       if (err instanceof InvalidSelectorError) {
         const detail = services.redactor.redactText(`invalid selector: ${err.message}`);
         const dispatchState =
@@ -2470,6 +2482,7 @@ async function runStepLoop(
           error: detail,
           ...(step.effect !== undefined ? { effect: step.effect } : {}),
         });
+        batchResults.delete(step.id);
         recordStepSummary(state, step, false, metadata.tier, detail, false, durationMs, metadata);
         endStep(false, durationMs, false, metadata.tier);
         break;
@@ -2492,6 +2505,7 @@ async function runStepLoop(
               ? { anchor: describeTarget(step.target) }
               : {}),
         });
+        batchResults.delete(step.id);
         recordStepSummary(state, step, false, undefined, detail, false, clock.now() - stepStart);
         endStep(false, clock.now() - stepStart, false);
         break;
@@ -2512,6 +2526,7 @@ async function runStepLoop(
         state.aborted = true;
         const durationMs = clock.now() - stepStart;
         const metadata = { ...performedAction, retrySafe: false };
+        batchResults.delete(step.id);
         recordStepSummary(state, step, false, metadata.tier, detail, false, durationMs, metadata);
         await emitStepEnd(writers, step.id, false, durationMs, {
           ...metadata,
