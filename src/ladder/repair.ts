@@ -1,44 +1,12 @@
-// Flightplan — auto-repair (Unit D): deterministic, pre-model page recovery.
-//
-// Cheap, deterministic recovery that keeps many failures off the L2/L3/L4 model tiers
-// (PLAN.md §5 Phase 5 deliverable; §7 "Auto-repair via failureReason/coveringElement"). When L1
-// fails carrying a structured `failureReason`, the orchestrator calls `attemptRepair` BEFORE the
-// AI climb. Three failure classes are repaired:
-//
-//   covered  → dismiss the covering overlay (Escape, then click the overlay by #id/.class), retry L1.
-//   disabled → poll the target's enabled state (bounded by pollMaxTicks × pollIntervalMs), retry L1.
-//   missing  → short settle, then re-run L1 (L1 always takes a fresh snapshot — l1.ts:215).
-//
-// =========================================================================================
-// Repair ≠ heal ≠ drift (PLAN P5 §1 design decision; Risk R2)
-// =========================================================================================
-// A repair is a PRE-ACTION page recovery that lets L1 resolve at all; it does NOT by itself imply
-// the resolved recipe changed. Heal/`drift_count` is detected independently by
-// `LockSession.recordResolution` (via `signatureBasis`). So repair is ORTHOGONAL to heal/drift:
-// it is surfaced ONLY as observability — extra `resolution_attempt` entries (with a `repair:` note)
-// that the runner already emits as trace events — never as a verdict or drift signal. This module
-// therefore RETURNS attempts; it never writes artifacts and never touches `drift_count`.
-//
-// =========================================================================================
-// Bounds (Risk R1 — repair must never loop/hang; repairs are FREE of model budget)
-// =========================================================================================
-// Repairs make NO model calls (no L2/L3/L4), so they do NOT touch `max_model_calls`/`max_cost_usd`/
-// `max_screenshots`/`max_steps`. They consume wall-clock only, and that is hard-bounded:
-//   - `maxAttempts` (default 2): total repair iterations across this call.
-//   - `pollMaxTicks` (default 8) × `pollIntervalMs` (default 250ms): the `disabled` poll ceiling.
-//   - `settleMs` (default 150ms): the `missing` settle.
-// All delays go through `ctx.sleep` (injectable → fake clock in tests; defaults to a real timer).
-// An exhausted repair simply escalates to the AI tiers exactly as today.
-
-import type { CoveringElement, InteractiveElement } from "../driver/index.ts";
-import { KeyboardPreflightError } from "../driver/keyboard.ts";
+// Deterministic recovery after a known pre-input failure.
+import { DEFAULT_TIMEOUTS } from "../config/resolve.ts";
+import { normalizeTarget } from "../flow/normalize-target.ts";
 import type { Step } from "../flow/types.ts";
-import { type L1Options, resolveL1 } from "./l1.ts";
+import { mayHaveDispatched } from "./dispatch.ts";
+import { actionVerbForStep, type L1Options, resolveL1 } from "./l1.ts";
+import { resolveSelectorToElement } from "./revalidate.ts";
+import { matchTarget } from "./target-matcher.ts";
 import type { ResolutionAttempt, ResolveContext, StepExecution } from "./types.ts";
-
-// ---------------------------------------------------------------------------
-// Public surface
-// ---------------------------------------------------------------------------
 
 /** The three repairable L1 failure classes. */
 export type RepairKind = "covered" | "disabled" | "missing";
@@ -110,81 +78,97 @@ export function mapFailureReason(
 // Per-kind repair actions
 // ---------------------------------------------------------------------------
 
-/** Build a stable CSS selector for a covering overlay, or undefined if it has no stable handle. */
-function coveringSelector(el: CoveringElement | undefined): string | undefined {
-  if (!el) return undefined;
-  if (el.id) return `#${el.id}`;
-  if (el.className) {
-    const first = el.className.split(/\s+/).filter(Boolean)[0];
-    if (first) return `.${first}`;
+/** Wait on the target already approved for input. A persistent cover ends the step. */
+export async function waitForCover(
+  step: Step,
+  initial: StepExecution,
+  ctx: ResolveContext,
+  retry: ((deadline: number) => Promise<StepExecution>) | undefined,
+  pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+): Promise<RepairResult> {
+  const now = ctx.now ?? Date.now;
+  const sleep = ctx.sleep ?? realSleep;
+  const timeout = step.timeout_ms ?? ctx.actionTimeoutMs ?? DEFAULT_TIMEOUTS.action_ms;
+  const deadline = initial.actionDeadline ?? now() + timeout;
+  const interval = Math.max(1, Math.min(pollIntervalMs, Math.floor(timeout / 4)));
+  let remaining = deadline - now();
+  let cover = initial.coveringElement;
+  const attempts: ResolutionAttempt[] = [];
+
+  while (retry && remaining > 0) {
+    const start = now();
+    const pause = Math.min(interval, remaining);
+    await sleep(pause);
+    remaining = Math.min(remaining - pause, deadline - now());
+    if (remaining <= 0) break;
+    const result = await retry(deadline);
+    attempts.push(repairAttempt(result, now() - start, "repair:covered: wait and re-resolve"));
+    if (result.ok || mayHaveDispatched(result.dispatchState)) {
+      return { execution: result, attempts, repaired: result.ok, kind: "covered" };
+    }
+    cover = result.coveringElement ?? cover;
+    remaining = Math.min(remaining, deadline - now());
   }
-  return undefined;
+
+  const label = cover?.id ? `#${cover.id}` : cover?.className || cover?.tag || "another element";
+  return {
+    execution: {
+      ...initial,
+      escalate: false,
+      dispatchState: "not_dispatched",
+      error: `Target is covered by ${label}. Add an explicit dismiss step if the cover requires input.`,
+    },
+    attempts,
+    repaired: false,
+    kind: "covered",
+  };
 }
 
-/**
- * Dismiss the covering overlay: press Escape, then (if the overlay has a stable selector) click it
- * optionally. Returns a human note describing what was tried (for the `resolution_attempt`).
- */
-async function dismissCovering(exec: StepExecution, ctx: ResolveContext): Promise<string> {
-  const parts: string[] = [];
-  try {
-    await ctx.driver.press("Escape");
-    parts.push("escape");
-  } catch (error) {
-    if (!(error instanceof KeyboardPreflightError)) throw error;
-    parts.push("escape not dispatched (focus unavailable)");
-  }
-  const sel = coveringSelector(exec.coveringElement);
-  if (sel) {
-    await ctx.driver.click(sel, { optional: true });
-    parts.push(`click ${sel}`);
-  }
-  return `repair:covered→${parts.join("+")}; retry`;
+function repairAttempt(result: StepExecution, durationMs: number, note: string): ResolutionAttempt {
+  return {
+    tier: result.tier,
+    ok: result.ok,
+    escalated: result.escalate,
+    note,
+    durationMs,
+    ...(result.selectorUsed !== undefined ? { selectorUsed: result.selectorUsed } : {}),
+    ...(result.strategy !== undefined ? { strategy: result.strategy } : {}),
+    ...(result.failureReason !== undefined ? { failureReason: result.failureReason } : {}),
+    ...(result.dispatchState !== undefined ? { dispatchState: result.dispatchState } : {}),
+  };
 }
 
-/** The target identity (role + accessible name) carried by the failed L1 exec, for re-finding it. */
-function identifyTarget(exec: StepExecution): { role: string; name: string } | undefined {
-  const c = exec.candidates?.[0];
-  if (c) return { role: c.role, name: c.name };
-  const m = exec.handoff?.topMatches?.[0];
-  if (m) return { role: m.role, name: m.name };
-  return undefined;
-}
-
-/** Find the target element in a fresh snapshot's interactive elements by role + accessible name. */
-function findTarget(
-  elements: InteractiveElement[],
-  target: { role: string; name: string },
-): InteractiveElement | undefined {
-  return elements.find((e) => e.role === target.role && e.name === target.name);
-}
-
-/**
- * Poll the target element's enabled state up to `pollMaxTicks` times (sleep → snapshot → check).
- * Returns whether it became enabled and how many ticks elapsed. Bounded — never loops unbounded.
- */
+/** Poll the approved control; a candidate from the model packet cannot drive a repair. */
 async function pollUntilEnabled(
+  step: Step,
   exec: StepExecution,
   ctx: ResolveContext,
   sleep: (ms: number) => Promise<void>,
   pollIntervalMs: number,
   pollMaxTicks: number,
 ): Promise<{ enabled: boolean; ticks: number }> {
-  const target = identifyTarget(exec);
+  const approved = exec.approvedTarget;
+  const action = actionVerbForStep(step);
+  if (!approved || !action) return { enabled: false, ticks: 0 };
+  const { selectors, nl } = normalizeTarget("target" in step ? step.target : undefined);
+  const authored = selectors.includes(approved.selector);
   for (let tick = 1; tick <= pollMaxTicks; tick++) {
     await sleep(pollIntervalMs);
-    const snapshot = await ctx.driver.snapshot();
-    // No identity to check against → we can only settle; re-resolve will re-decide.
-    if (!target) return { enabled: false, ticks: tick };
-    const el = findTarget(snapshot.interactiveElements, target);
-    if (el && !el.disabled) return { enabled: true, ticks: tick };
+    const snapshot = await ctx.driver.snapshot({ attributes: true });
+    const { matches } = matchTarget(nl, action, snapshot);
+    const element = authored
+      ? resolveSelectorToElement(approved.selector, snapshot.interactiveElements)
+      : matches.length === 1
+        ? matches[0]
+        : undefined;
+    if (element && !element.disabled) return { enabled: true, ticks: tick };
+    if (!element && authored && ctx.driver.elementState) {
+      const state = await ctx.driver.elementState(approved.selector);
+      if (state.count === 1 && state.disabled === false) return { enabled: true, ticks: tick };
+    }
   }
   return { enabled: false, ticks: pollMaxTicks };
 }
-
-// ---------------------------------------------------------------------------
-// The repair engine
-// ---------------------------------------------------------------------------
 
 /**
  * Attempt a bounded auto-repair on a failed L1 execution, re-running L1 after each repair action.
@@ -225,10 +209,21 @@ export async function attemptRepair(
     let note: string;
     let stop = false; // after this retry, stop attempting further repair (exhausted recovery).
 
+    const target = current.approvedTarget;
     if (kind === "covered") {
-      note = await dismissCovering(current, ctx);
-    } else if (kind === "disabled") {
-      const poll = await pollUntilEnabled(current, ctx, sleep, pollIntervalMs, pollMaxTicks);
+      const result = await waitForCover(
+        step,
+        current,
+        ctx,
+        target
+          ? (deadline) => resolveL1(step, ctx, l1Opts, undefined, undefined, { target, deadline })
+          : undefined,
+        pollIntervalMs,
+      );
+      return { ...result, attempts: [...attempts, ...result.attempts] };
+    }
+    if (kind === "disabled") {
+      const poll = await pollUntilEnabled(step, current, ctx, sleep, pollIntervalMs, pollMaxTicks);
       note = `repair:disabled→poll(${poll.ticks} tick${poll.ticks === 1 ? "" : "s"}, enabled=${poll.enabled}); retry`;
       if (!poll.enabled) stop = true; // never enabled within the bound → don't re-poll.
     } else {
@@ -236,19 +231,15 @@ export async function attemptRepair(
       note = `repair:missing→settle(${settleMs}ms)+re-snapshot; retry`;
     }
 
-    // Re-run L1 (which always takes a fresh snapshot — l1.ts:215 — so this is settle + re-resolve).
-    const retried = await resolveL1(step, ctx, l1Opts);
-    const a: ResolutionAttempt = {
-      tier: "L1",
-      ok: retried.ok,
-      escalated: retried.escalate,
-      note,
-      durationMs: now() - t0,
-    };
-    if (retried.selectorUsed !== undefined) a.selectorUsed = retried.selectorUsed;
-    if (retried.strategy !== undefined) a.strategy = retried.strategy;
-    if (retried.failureReason !== undefined) a.failureReason = retried.failureReason;
-    attempts.push(a);
+    const retried = await resolveL1(
+      step,
+      ctx,
+      l1Opts,
+      undefined,
+      undefined,
+      target ? { target } : undefined,
+    );
+    attempts.push(repairAttempt(retried, now() - t0, note));
 
     current = retried;
     if (retried.ok || !retried.escalate) break; // resolved (or terminal) → stop repairing.

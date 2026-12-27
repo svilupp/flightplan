@@ -392,13 +392,15 @@ export interface EvalOptions {
  * `dispatchState`: `"frame"` means the frame itself could never be entered — nothing ran, so the
  * step is cleanly `not_dispatched`; `"script"` means the frame WAS entered and the script started
  * executing before throwing — its side effects (if any) are unknown, so the step is `"uncertain"`,
- * mirroring the emit case's `dispatched-unconfirmed`. Omitted on `ok: true`.
+ * mirroring the emit case's `dispatched-unconfirmed`. A `"restore"` failure carries the
+ * dispatch evidence from the completed script attempt.
  */
 export interface EvalResult {
   ok: boolean;
   value?: unknown;
   error?: string;
-  phase?: "frame" | "script";
+  phase?: "frame" | "script" | "restore";
+  dispatchState?: DispatchState;
 }
 
 /** Options for `Driver.screenshot()`. Returns base64 (FINDINGS §7). */
@@ -446,6 +448,8 @@ export interface SignatureOpts {
    * This is the boundary form of browser-pilot's `stateSignatureChanges` `mode?: 'text'|'structure'`.
    */
   mode?: "text" | "structure";
+  /** Reuse the captured tree and its ref identities when hashing structure. */
+  snapshot?: PageSnapshot;
   /**
    * Structural masking selectors, forwarded to browser-pilot's `captureStructureSignature`
    * `maskSelectors` (L0 cache-hit quality — Layer 2 `[cache] ignore_regions`). Only meaningful for

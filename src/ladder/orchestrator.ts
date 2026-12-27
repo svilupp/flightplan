@@ -20,7 +20,7 @@ import type { Step } from "../flow/types.ts";
 import { dispatchResolved, mayHaveDispatched } from "./dispatch.ts";
 import { resolveL0 } from "./l0.ts";
 import { actionVerbForStep, buildBatchStep, type L1Options, resolveL1 } from "./l1.ts";
-import { attemptRepair, type RepairOptions } from "./repair.ts";
+import { attemptRepair, type RepairOptions, waitForCover } from "./repair.ts";
 import type {
   AiHooks,
   Ladder,
@@ -173,12 +173,12 @@ export async function resolveStep(
         // reintroducing any snapshot/ranking/lock behavior (the dispatch policy stays the default
         // `{ allowed: true }`; nothing above this call touches the driver).
         const batchStep = buildBatchStep(step, verb, [selector]);
-        const dispatched = await dispatchResolved(ctx.driver, [batchStep], { onFail: "stop" });
+        const dispatched = await dispatchResolved(ctx, [batchStep], { onFail: "stop" });
         const stepResult = dispatched.stepResult;
         const ok =
           stepResult?.success === true &&
           stepResult.outcomeStatus !== "ambiguous" &&
-          dispatched.dispatchState !== "not_dispatched";
+          dispatched.dispatchState === "dispatched";
         const exec: StepExecution = {
           ok,
           tier: "L1",
@@ -277,6 +277,16 @@ export async function resolveStep(
   // A failed L0 replay that may have crossed the effect boundary is terminal for this logical
   // step. Do not hand it to L1/repair/AI, which would turn a transport ambiguity into a replay.
   if (mayHaveDispatched(l0.dispatchState)) return { execution: l0, attempts };
+  if (l0.failureReason === "covered") {
+    const recovery = await waitForCover(
+      step,
+      l0,
+      ctx,
+      (deadline) => resolveL0(step, ctx, undefined, deadline),
+      opts.repair?.pollIntervalMs,
+    );
+    return { execution: recovery.execution, attempts: [...attempts, ...recovery.attempts] };
+  }
 
   // CRITICAL: if L0 VALIDATED then REPLAYED and the replay FAILED (`l0.replayed`), the page may
   // have mutated → L1 must take a FRESH snapshot. A clean pre-replay L0 miss did NOT act, so L1

@@ -522,7 +522,7 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
       match: { url_glob: "http://localhost:3100/admin-crud*", sig: "text:STALE|x;struct:/x|y" },
       strategies: [
         { kind: "testid", selector: "[data-row-id='u2'] [data-testid='row-check']", greens: 1 },
-        { kind: "testid", selector: '[data-testid="bulk-delete"]', greens: 0 },
+        { kind: "testid", selector: '[data-testid="bulk-delete"]', greens: 1 },
       ],
     };
     const iconStep: Step = {
@@ -573,7 +573,7 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
       selector: "role:button[2]",
       strategy: "role_name",
       match: { url_glob: "http://localhost:3100/icon-editor*", sig },
-      strategies: [{ kind: "role_name", selector: "role:button[2]", greens: 2 }],
+      strategies: [{ kind: "role_name", selector: "role:button[2]", greens: 2, ai_chosen: true }],
     };
     const iconStep: Step = { id: "click_italic", do: "ai_pick", target: "the italic icon" };
     const r = await resolveL0(iconStep, { driver, now: () => 0, lock: hookFor(recipe) });

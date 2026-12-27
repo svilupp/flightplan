@@ -22,6 +22,7 @@
 import type { InteractiveElement } from "../driver/index.ts";
 import type { Strategy } from "../types.ts";
 import { isInteractiveRole } from "./fuzzy.ts";
+import { resolveSelectorToElement } from "./revalidate.ts";
 import type { BatchActionVerb, StrategyCandidate } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -46,9 +47,9 @@ function escapeAttrValue(v: string): string {
 export function testidSelectorForElement(el: InteractiveElement): string | undefined {
   const attrs = el.attributes;
   if (!attrs) return undefined;
-  const testid = attrs["data-testid"] ?? attrs["data-test"] ?? attrs["data-qa"];
-  if (testid && testid.trim().length > 0) {
-    return `[data-testid='${escapeAttrValue(testid)}']`;
+  for (const key of ["data-testid", "data-test", "data-qa"]) {
+    const testid = attrs[key];
+    if (testid && testid.trim().length > 0) return `[${key}='${escapeAttrValue(testid)}']`;
   }
   return undefined;
 }
@@ -264,6 +265,19 @@ export function buildStrategyArray(
   if (text) candidates.push({ selector: text, strategy: "scoped_text", element: el });
 
   return candidates;
+}
+
+/** Keep only selectors whose pre-action identity is the chosen snapshot element. */
+export function confirmedSelectors(
+  candidates: readonly StrategyCandidate[],
+  element: InteractiveElement,
+  elements: readonly InteractiveElement[],
+): StrategyCandidate[] {
+  return candidates.filter(
+    ({ selector }) =>
+      selector === `ref:${element.ref}` ||
+      resolveSelectorToElement(selector, elements)?.ref === element.ref,
+  );
 }
 
 /**

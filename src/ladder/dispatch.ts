@@ -5,8 +5,9 @@
 // cannot accidentally re-dispatch after an uncertain result.
 
 import { normalizeBatchResult } from "../driver/dispatch-metadata.ts";
-import type { BatchOptions, BatchResult, BatchStep, Driver, StepResult } from "../driver/index.ts";
+import type { BatchOptions, BatchResult, BatchStep, StepResult } from "../driver/index.ts";
 import type { ActionReceipt, DispatchState, RetryDecisionReason } from "../driver/types.ts";
+import type { ResolveContext } from "./types.ts";
 
 export interface DispatchPolicy {
   allowed: boolean;
@@ -30,30 +31,45 @@ export interface DispatchResult {
  * provide enough evidence to prove that no input reached the page.
  */
 export async function dispatchResolved(
-  driver: Driver,
+  { driver, beforeInput, now = Date.now }: Pick<ResolveContext, "driver" | "beforeInput" | "now">,
   steps: [BatchStep],
   opts: BatchOptions | undefined,
   policy: DispatchPolicy = { allowed: true },
 ): Promise<DispatchResult> {
   if (!policy.allowed) {
-    const retryReason = policy.reason ?? "dispatch vetoed before browser input";
-    const retryDecisionReason: RetryDecisionReason = "retry_unsafe";
-    const receipt: ActionReceipt = {
-      dispatchState: "not_dispatched",
-      retrySafe: true,
-      inputEventsSent: [],
-      attempts: 0,
-      retryDecisionReason,
-      retryReason,
-    };
-    return {
-      dispatchState: "not_dispatched",
-      retrySafe: true,
-      attempts: 0,
-      retryDecisionReason,
-      retryReason,
-      receipt,
-    };
+    return veto(policy.reason ?? "dispatch vetoed before browser input");
+  }
+
+  if (beforeInput) {
+    const start = now();
+    const step = steps[0];
+    const selectors = typeof step.selector === "string" ? [step.selector] : (step.selector ?? []);
+    const refs = selectors.filter((selector) => selector.startsWith("ref:"));
+    const original = refs.length ? driver.exportRefMap() : undefined;
+    await beforeInput();
+    if (original) {
+      // A snapshot can renumber a ref. Keep its backend identity across the observation.
+      const current = driver.exportRefMap();
+      const refByNode = new Map(Object.entries(current).map(([ref, node]) => [node, ref]));
+      const remapped: string[] = [];
+      for (const selector of selectors) {
+        const ref = selector.slice(4);
+        if (!selector.startsWith("ref:") || original[ref] === current[ref]) {
+          remapped.push(selector);
+          continue;
+        }
+        const node = original[ref];
+        const updated = node === undefined ? undefined : refByNode.get(node);
+        if (!updated) return veto("approved element changed during pre-input observation");
+        remapped.push(`ref:${updated}`);
+      }
+      steps = [{ ...step, selector: remapped }];
+    }
+    if (opts?.timeout !== undefined) {
+      const timeout = opts.timeout - (now() - start);
+      if (timeout <= 0) return veto("action deadline expired before input");
+      opts = { ...opts, timeout };
+    }
   }
 
   const result = normalizeBatchResult(await driver.batch(steps, opts));
@@ -103,6 +119,25 @@ export async function dispatchResolved(
       ...(retryDecisionReason !== undefined ? { retryDecisionReason } : {}),
       ...(retryReason !== undefined ? { retryReason } : {}),
     },
+  };
+}
+
+function veto(retryReason: string): DispatchResult {
+  const receipt: ActionReceipt = {
+    dispatchState: "not_dispatched",
+    retrySafe: true,
+    inputEventsSent: [],
+    attempts: 0,
+    retryDecisionReason: "retry_unsafe",
+    retryReason,
+  };
+  return {
+    dispatchState: receipt.dispatchState,
+    retrySafe: true,
+    attempts: 0,
+    retryDecisionReason: "retry_unsafe",
+    retryReason,
+    receipt,
   };
 }
 

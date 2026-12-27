@@ -91,12 +91,21 @@ to make the promoted lock read-only. A required heal is reported as drift and fa
 without writing the lock; rerun unlocked locally, review the new lock, then promote the pair.
 Frozen mode permits live fallback when no lock exists. CI that requires a promoted baseline must
 check that `<your-flow>.lock.toml` exists before running.
+Replay checks the bound target and uses previously confirmed selectors. New locks bind mixed
+locator lists to all resolved entries. If an old AI entry has a different control name, run unlocked
+with AI enabled to relearn it before frozen replay.
 
 ## Selector translation
 
-Flightplan targets are ordered locator lists: durable selectors first and one natural-language
-intent last. Only the natural-language entry is used as the fuzzy or AI intent; selectors feed the
-deterministic tier.
+Put durable selectors first and natural-language intent last in a locator list. The deterministic
+name fallback needs a unique full accessible name, label, or test ID, ignoring case, punctuation,
+spacing, and a leading article. Phrases such as “the Save button” supply the name and role.
+Fill and select can also match a unique field containing all the name words. An identifier such as
+`D1235` after the name needs evidence in the row, page text, or URL. Use an explicit selector or
+enable AI for descriptions that do not name the control.
+
+Add an explicit dismiss step when a cover needs input. Flightplan gives transient covers up to
+`action_ms` to clear and reports a persistent cover before dispatch.
 
 | Browser-pilot value | Flightplan value | Rule |
 | --- | --- | --- |
@@ -207,8 +216,8 @@ is fail-closed: the tool must advertise `annotations.readOnlyHint = true`. Use `
 "idempotent"` or `"at_most_once"` only after reviewing the tool's mutation behavior. A failure
 before invocation is `not_dispatched` and retry-safe; once invocation begins, a rejection is
 reported as `uncertain` and Flightplan never automatically redispatches it. An at-most-once call
-with an unconfirmed result therefore becomes `inconclusive` unless a deterministic postcondition
-proves the outcome.
+with an unconfirmed result therefore becomes `inconclusive` unless all after-assertions pass and
+Flightplan observed at least one deterministic postcondition false before the call.
 
 Result assertions support a dot path plus either typed `equals` (string, number, boolean, or null) or
 `exists = true|false`. Result captures retain the structured value in memory for later templating,

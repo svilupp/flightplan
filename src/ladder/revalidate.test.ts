@@ -26,9 +26,11 @@ describe("parseDurableSelector", () => {
   test("role-only → role", () => {
     expect(parseDurableSelector("role:button")).toEqual({ role: "button" });
   });
-  test("testid → testid value", () => {
-    expect(parseDurableSelector("[data-testid='save']")).toEqual({ testid: "save" });
-    expect(parseDurableSelector("[data-qa=go]")).toEqual({ testid: "go" });
+  test("testid → exact attribute key and value", () => {
+    expect(parseDurableSelector("[data-testid='save']")).toEqual({
+      attr: { key: "data-testid", value: "save" },
+    });
+    expect(parseDurableSelector("[data-qa=go]")).toEqual({ attr: { key: "data-qa", value: "go" } });
   });
   test("label → aria-label / placeholder attr", () => {
     expect(parseDurableSelector("[aria-label='Close']")).toEqual({

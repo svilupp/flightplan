@@ -144,6 +144,21 @@ export async function runAssertion(
   return result;
 }
 
+/** Observe an after-assertion once, without polling or invoking an AI judge. */
+export async function observeAssertion(
+  assertion: Assertion,
+  ctx: AssertContext,
+  snapshot: NonNullable<ConditionOpts["snapshot"]>,
+): Promise<NonNullable<AssertionResult["outcome"]>> {
+  if (assertion.type === "ai_judge" || assertion.type === "result") return "unknown";
+  const result = await evaluateDeterministic(assertion, {
+    ...resolveConditionOpts(assertion, ctx),
+    timeoutMs: 0,
+    snapshot,
+  });
+  return result.outcome ?? (result.pass ? "pass" : "fail");
+}
+
 /**
  * Run all assertions for a given `phase` ('before' | 'after'), honouring eager vs deferred.
  * Returns ALL results produced (the runner decides fail-fast from `failOnAssertion`).

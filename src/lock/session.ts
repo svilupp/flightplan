@@ -20,7 +20,7 @@
 // (dependency direction: the runner owns orchestration; lock/ stays a leaf domain it composes).
 
 import type { Step } from "../flow/index.ts";
-import { describeTarget } from "../flow/normalize-target.ts";
+import { describeBoundTarget } from "../flow/normalize-target.ts";
 import { defaultFileSystem } from "../fs-default.ts";
 import type { LockHook, StepExecution } from "../ladder/index.ts";
 import type { FileSystemPort } from "../runtime.ts";
@@ -111,13 +111,6 @@ export interface RecordResolutionResult {
 // ---------------------------------------------------------------------------
 // LockSession
 // ---------------------------------------------------------------------------
-
-/** The step's human-readable target description (for the persisted recipe's `target` field):
- * the target list's NL entry, else its first selector entry, else `undefined` — the lock
- * `target` description field never uses the bare step id (v002-1 §1 "lock target description"). */
-function targetTextOf(step: Step): string | undefined {
-  return "target" in step ? describeTarget(step.target) : undefined;
-}
 
 /**
  * The per-run lock coordinator. Construct via {@link openLockSession} (which does the file I/O);
@@ -234,6 +227,8 @@ export class LockSession {
 
     const match: LockMatch = { url_glob: deriveUrlGlob(basis.url), sig: basis.sig };
     const entry: ComposedEntry | undefined = this.composed.byKey.get(step.id);
+    const boundTarget = "target" in step ? describeBoundTarget(step.target) : undefined;
+    const target = opts.resolvedAtL0 ? (entry?.target.target ?? boundTarget) : boundTarget;
 
     const decision = decideLockWrite({
       mode: this.mode,
@@ -242,7 +237,7 @@ export class LockSession {
       ...(opts.revalidated ? { revalidated: true } : {}),
       step: {
         id: step.id,
-        ...(targetTextOf(step) !== undefined ? { target: targetTextOf(step) } : {}),
+        ...(target !== undefined ? { target } : {}),
       },
       execution,
       match,

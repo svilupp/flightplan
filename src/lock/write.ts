@@ -67,6 +67,7 @@ function strategyToObject(e: StrategyEntry): Record<string, unknown> {
   };
   if (e.last_ok !== undefined) out.last_ok = e.last_ok;
   if (e.last_drift !== undefined) out.last_drift = e.last_drift;
+  if (e.ai_chosen) out.ai_chosen = true;
   return out;
 }
 
@@ -307,7 +308,6 @@ export function decideLockWrite(input: WriteDecisionInput): WriteDecision {
     pinnedLabel,
     redactNote,
   } = input;
-
   // REDACT then SANITIZE the AI-emitted note at THIS sink (before it enters any target). Redaction
   // (the injected `redactNote`) masks secret VALUES echoed in a note so they never reach the
   // committed lock (DESIGN §4). Sanitization (`sanitizeNote`, PLAN_v003 §6 v003-4) then strips
@@ -375,7 +375,10 @@ export function decideLockWrite(input: WriteDecisionInput): WriteDecision {
   }
 
   // Nothing durable to persist (e.g. a ref-only resolution that could not be re-derived).
-  if (execution.durableSelector === undefined) {
+  const hasSelector = execution.confirmedStrategies
+    ? execution.confirmedStrategies.length > 0
+    : execution.durableSelector !== undefined;
+  if (!execution.ok || !hasSelector) {
     return { healed: false, fail: false, note: "no durable selector (no write)" };
   }
 

@@ -21,6 +21,7 @@ kind = "role_name"
 selector = "role:button[1]"
 greens = 1
 last_ok = "2026-07-03T16:26:16.930Z"
+ai_chosen = true
 
 [[targets.strategies]]
 kind = "role_name"

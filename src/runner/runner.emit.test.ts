@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { FakeClock } from "../assert/clock.ts";
 import type { ConnectConfig, ResolvedConfig } from "../config/index.ts";
 import { resolveConfigWithDefaults } from "../config/index.ts";
+import { EmitPreflightError } from "../driver/browser-pilot-driver.ts";
 import { MockDriver } from "../driver/index.ts";
 import { runFlow } from "./runner.ts";
 import type { RunOptions } from "./types.ts";
@@ -219,7 +220,7 @@ describe("runFlow — emit step (delivery failure)", () => {
     expect(String(sendStep?.error ?? "")).toContain("awaited reply");
   });
 
-  test("a rejected emitCommand (ambiguous socket / timeout) is a normal step failure, not an infra error", async () => {
+  test("an ambiguous socket fails before dispatch", async () => {
     const { flowPath, outDir } = await writeFlow(EMIT_FLOW);
     const driver = new MockDriver();
     driver.setSnapshot({
@@ -230,7 +231,7 @@ describe("runFlow — emit step (delivery failure)", () => {
       interactiveElements: [],
       text: "sent",
     });
-    driver.enqueueEmitError(new Error("EmitTargetError: 2 candidate sockets, expected 1"));
+    driver.enqueueEmitError(new EmitPreflightError("2 candidate sockets, expected 1"));
 
     const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
 

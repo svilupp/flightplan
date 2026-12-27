@@ -139,6 +139,8 @@ export interface AiJudgeOptions {
  */
 export interface ConditionOpts {
   driver: Driver;
+  /** Shared, lazy snapshot for a one-shot pre-input observation. */
+  snapshot?: () => Promise<import("../driver/types.ts").PageSnapshot>;
   /** The effective deadline for THIS assertion (assertion `timeout_ms` ?? default). */
   timeoutMs: number;
   /** The fixed interval between polls. */

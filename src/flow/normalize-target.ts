@@ -10,8 +10,10 @@
 //
 // Ordering semantics (PLAN_v002 v002-1): selector entries keep author order — they become
 // browser-pilot's ordered selector array (L1's explicit hints, tried before derived strategies).
-// The NL entry's POSITION is not semantic: it feeds fuzzy ranking + the L2/L3 intent, it is not
-// an ordered attempt. Convention puts it last, reading "try these, else find this".
+// The natural-language entry supplies the deterministic name fallback and the AI intent.
+// Convention puts it last, reading "try these, else find this".
+
+import { sha256Text } from "../runtime.ts";
 
 /** How one locator entry is classified. Everything non-`nl` feeds the L1 selector array. */
 export type LocatorClass = "ref" | "role" | "text" | "css" | "nl";
@@ -79,6 +81,18 @@ export function normalizeTarget(target: string | readonly string[] | undefined):
 export function describeTarget(target: string | readonly string[] | undefined): string | undefined {
   const n = normalizeTarget(target);
   return n.nl ?? n.selectors[0];
+}
+
+/** Bind the lock to all effective locators without adding raw selectors to the description. */
+export function describeBoundTarget(
+  target: string | readonly string[] | undefined,
+): string | undefined {
+  const { selectors, nl } = normalizeTarget(target);
+  const locators = nl === undefined ? selectors : [...selectors, nl];
+  const description = nl ?? selectors[0];
+  return locators.length > 1
+    ? `${description}\nsha256:${sha256Text(JSON.stringify(locators))}`
+    : description;
 }
 
 /**

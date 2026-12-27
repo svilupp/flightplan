@@ -259,10 +259,10 @@ function acquireWithinContext(
   });
 }
 
-/**
- * The real driver. Construct with optional dialog policy, then `connect(cfg)` → `page()` →
- * page ops → `teardown()`.
- */
+/** Socket selection failed before the driver attempted to send a frame. */
+export class EmitPreflightError extends Error {}
+
+/** Connect to a page and own its cleanup through `teardown()`. */
 export class BrowserPilotDriver implements Driver {
   private readonly jevEvidenceChecks = new WeakMap<JevVisualEvidence, () => Promise<boolean>>();
 
@@ -1137,6 +1137,33 @@ export class BrowserPilotDriver implements Driver {
     }
     const result = await page.batch(settled, effective);
     const normalized = normalizeBatchResult(result);
+    // BP 0.8 can exhaust the CDP action deadline before returning the last actionability
+    // check. Recover the cover for diagnostics with a read, after input has been refused.
+    const rejected = normalized.steps[0];
+    if (
+      settled.length === 1 &&
+      rejected?.dispatchState === "not_dispatched" &&
+      rejected.error === "Action deadline exceeded before dispatch" &&
+      page.getCurrentFrame() === null
+    ) {
+      const value = settled[0]?.selector;
+      const selector = typeof value === "string" ? value : value?.[0];
+      if (selector) {
+        const diagnostic = await page.diagnose(selector).catch(() => undefined);
+        const cover =
+          diagnostic && "interactivity" in diagnostic
+            ? diagnostic.interactivity.coveringElement
+            : undefined;
+        if (cover) {
+          rejected.failureReason = "covered";
+          rejected.coveringElement = {
+            tag: cover.tagName,
+            ...(cover.id ? { id: cover.id } : {}),
+            ...(cover.className ? { className: cover.className } : {}),
+          };
+        }
+      }
+    }
     if (this.dialogFailure) {
       const failure = this.dialogFailure;
       this.dialogFailure = undefined;
@@ -1274,9 +1301,7 @@ export class BrowserPilotDriver implements Driver {
   /**
    * Delegate to browser-pilot's `page.emitMessage` (>=0.2.0). Feature-detected: a `Page` from an
    * older browser-pilot lacks `emitMessage`, and this throws a clear upgrade error rather than
-   * silently misbehaving — the pin's `TODO` marks where this stops being purely defensive. Any bp
-   * throw (ambiguous-socket `EmitTargetError`, an `awaitReply` timeout) propagates as-is; the
-   * runner's `emit` case catches it and maps it to a normal step failure, not an infra error.
+   * silently misbehaving. Only a socket-selection error proves that the send never started.
    */
   async emitCommand(opts: EmitCommandOptions): Promise<EmitCommandResult> {
     return this.inSelectedFrame(
@@ -1286,13 +1311,19 @@ export class BrowserPilotDriver implements Driver {
         },
       ) => {
         if (typeof page.emitMessage !== "function") {
-          throw new Error(
+          throw new EmitPreflightError(
             "emit step requires browser-pilot >=0.2.0 (page.emitMessage is not available on the " +
               "connected browser-pilot Page) — upgrade the pinned browser-pilot dependency.",
           );
         }
         const { channel: _channel, payload, ...wsOpts } = opts;
-        return page.emitMessage(payload, wsOpts);
+        try {
+          return await page.emitMessage(payload, wsOpts);
+        } catch (error) {
+          if (error instanceof Error && error.name === "EmitTargetError")
+            throw new EmitPreflightError(error.message, { cause: error });
+          throw error;
+        }
       },
     );
   }
@@ -1424,32 +1455,45 @@ export class BrowserPilotDriver implements Driver {
    * whatever frame context was active before the call (this is a one-shot escape hatch, not a
    * stateful switch like {@link switchToFrame}). `args` is JSON-serialized and spliced into an
    * async-function-call wrapper around `script`. A missing frame or a script exception returns
-   * `{ ok: false, error }`. A failed context restore throws after the script attempt.
+   * `{ ok: false, error }`. A failed restore also preserves the script's dispatch state.
    */
   async evalInFrame(opts: EvalOptions): Promise<EvalResult> {
-    return this.inSelectedFrame(async (page, frame) => {
-      const run = async (): Promise<EvalResult> => {
-        try {
-          const argsJson = JSON.stringify(opts.args ?? {});
-          const wrapped = `(async function (args) {\n${opts.script}\n})(${argsJson})`;
-          return { ok: true, value: await page.evaluate(wrapped) };
-        } catch (err) {
-          return {
+    const attempt: { result?: EvalResult } = {};
+    try {
+      return await this.inSelectedFrame(async (page, frame) => {
+        const run = async (): Promise<EvalResult> => {
+          try {
+            const argsJson = JSON.stringify(opts.args ?? {});
+            const wrapped = `(async function (args) {\n${opts.script}\n})(${argsJson})`;
+            attempt.result = { ok: true, value: await page.evaluate(wrapped) };
+          } catch (error) {
+            attempt.result = {
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+              phase: "script",
+            };
+          }
+          return attempt.result;
+        };
+        if (opts.frame === undefined) return run();
+        return (
+          (await frame.inChild(opts.frame, run)) ?? {
             ok: false,
-            error: err instanceof Error ? err.message : String(err),
-            phase: "script",
-          };
-        }
+            error: `evalInFrame: could not enter frame (${opts.frame})`,
+            phase: "frame",
+          }
+        );
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!attempt.result) return { ok: false, error: message, phase: "frame" };
+      return {
+        ok: false,
+        phase: "restore",
+        dispatchState: attempt.result.ok ? "dispatched" : "uncertain",
+        error: `Could not restore frame: ${message}`,
       };
-      if (opts.frame === undefined) return run();
-      return (
-        (await frame.inChild(opts.frame, run)) ?? {
-          ok: false,
-          error: `evalInFrame: could not enter frame (${opts.frame})`,
-          phase: "frame",
-        }
-      );
-    });
+    }
   }
 
   // --- evaluate (bare escape-hatch JS expression) ---
@@ -1673,17 +1717,15 @@ export class BrowserPilotDriver implements Driver {
   // --- page signature ---
 
   async captureStateSignature(opts?: SignatureOpts): Promise<string> {
-    // Phase 7 Change 4: `opts.mode` is now REAL against browser-pilot 0.1.0.
-    //  - 'structure' → bp's role-tree `captureStructureSignature` ("{urlPath}|{hash}").
-    //  - 'text' / absent → bp's text-hash `captureStateSignature` ("{url}|{hash}") — the
-    //    baseline, byte-identical to before, so default behaviour is unchanged.
+    const structure = opts?.mode === "structure";
+    const mask = opts?.maskSelectors?.length ? { maskSelectors: opts.maskSelectors } : undefined;
+    // Hash the caller's main-page snapshot without changing its refs or the selected frame.
+    if (structure && opts.snapshot) return bpCaptureStructureSignature(opts.snapshot, mask);
     return this.withPage((page, frame) =>
       frame.inMain(() =>
         retrySnapshotConflict(
           () =>
-            opts?.mode === "structure"
-              ? bpCaptureStructureSignature(page, { maskSelectors: opts.maskSelectors })
-              : bpCaptureStateSignature(page),
+            structure ? bpCaptureStructureSignature(page, mask) : bpCaptureStateSignature(page),
           this.hostOptions.acquisitionContext,
         ),
       ),

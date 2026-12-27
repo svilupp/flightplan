@@ -77,12 +77,14 @@ describe("BrowserPilotDriver background automation page", () => {
     await active.goto(`http://127.0.0.1:${server!.port}/frame-host`, { waitForNavigation: false });
     const mainText = await active.captureStateSignature();
     const structure = { mode: "structure" as const, maskSelectors: ["heading/Committed"] };
+    const snapshot = await active.snapshot({ scope: "main" });
     const mainStructure = await active.captureStateSignature(structure);
     expect(mainText).toContain("/frame-host|");
     expect(mainStructure).toStartWith("/frame-host|");
     expect(await active.switchToFrame("#frame")).toBe(true);
 
     expect(await active.captureStateSignature(structure)).toBe(mainStructure);
+    expect(await active.captureStateSignature({ ...structure, snapshot })).toBe(mainStructure);
     expect(await active.captureStateSignature()).toBe(mainText);
     expect((await active.elementState("css:h1")).text).toBe("Child Committed");
   });

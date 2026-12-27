@@ -327,7 +327,7 @@ describe("actOnPick — AI-tier pick candidate ordering", () => {
     // (1) The action array leads with the authoritative ref — NOT the bare `role:button`.
     const selectors = batchSelectors(d);
     expect(selectors[0]).toBe("ref:e2");
-    expect(selectors).toEqual(["ref:e2", "role:button"]);
+    expect(selectors).toEqual(["ref:e2"]);
 
     // (2) Lock learning re-derives a DURABLE selector from the CHOSEN element (e2's testid), because
     // `selectorUsedToStrategy("ref:e2")` is null. It must be e2's testid, never the bare `role:button`.

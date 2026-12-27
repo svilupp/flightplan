@@ -117,7 +117,7 @@ async function poll(
 
   const observe = async (): Promise<Probe> => {
     try {
-      return await probe(makeSnapshotSource(driver));
+      return await probe(opts.snapshot ?? makeSnapshotSource(driver));
     } catch (error) {
       if (!isSnapshotConflict(error)) throw error;
       return { pass: false, outcome: "unknown", message: "page changed during observation" };
@@ -646,14 +646,18 @@ export function pageState(
     } catch {
       observed = undefined;
     }
-    const pass =
+    const value =
       expected === "dialog"
-        ? observed?.dialogOpen === true
+        ? observed?.dialogOpen
         : expected === "menu"
-          ? observed?.menuOpen === true
-          : (observed?.popupCount ?? 0) > 0;
+          ? observed?.menuOpen
+          : observed?.popupCount === undefined
+            ? undefined
+            : observed.popupCount > 0;
+    const pass = value === true;
     return {
       pass,
+      ...(value === undefined ? { outcome: "unknown" as const } : {}),
       message: pass ? `page state ${expected} holds` : `page state ${expected} was not observed`,
     };
   });
@@ -694,6 +698,7 @@ export function transition(
     const ok = beforeValue !== undefined && currentValue !== beforeValue;
     return {
       pass: ok,
+      ...(beforeValue === undefined ? { outcome: "unknown" as const } : {}),
       message: ok
         ? `${kind} observed (${String(beforeValue)} → ${String(currentValue)})`
         : `${kind} not observed (before=${String(beforeValue)}, current=${String(currentValue)})`,

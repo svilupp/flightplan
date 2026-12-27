@@ -80,6 +80,8 @@ export interface LockCandidate {
  *                  "drift resets confidence").
  */
 export interface StrategyEntry {
+  /** This selector was confirmed on an element chosen by an AI resolver. */
+  ai_chosen?: true;
   kind: Strategy;
   selector: string;
   greens: number;

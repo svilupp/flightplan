@@ -1,6 +1,6 @@
 version = 2
 source = "examples/flows/overlays.toml"
-source_hash = "sha256:6f383bea96c3ff6d54fd321d9147ee6af326b4f9d64f60111ac47a43b4eca461"
+source_hash = "sha256:dd7dda71f4f610241078af2a2481f9150406d2f4a73a710eb5d0966b57f1bd82"
 description = "Dismiss the cookie overlay and place an order on the overlays fixture"
 
 [[targets]]

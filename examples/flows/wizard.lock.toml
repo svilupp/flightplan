@@ -1,6 +1,6 @@
 version = 2
 source = "examples/flows/wizard.toml"
-source_hash = "sha256:c9e5bb77812c181d5c798331552d154d5b5339408deb5a5b1f9cad353c5889a8"
+source_hash = "sha256:de119416404166952f9a607d3d85f4772ef024718c6e38f9c875d3d3132805a5"
 description = "Complete the multi-step wizard and assert the welcome result"
 
 [[targets]]

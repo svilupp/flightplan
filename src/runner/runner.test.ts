@@ -32,6 +32,7 @@ import {
 } from "../driver/index.ts";
 import { NavigationFailure } from "../driver/navigation.ts";
 import { computeSourceHash } from "../flow/index.ts";
+import { describeBoundTarget } from "../flow/normalize-target.ts";
 import { emptyLock, loadLockFile, writeLockFile } from "../lock/index.ts";
 import {
   DEFAULT_CONNECT_CONFIG,
@@ -993,7 +994,7 @@ description = "lock manager"
 [[steps]]
 id = "act"
 do = "click"
-target = ["text:Primary", "click the primary button"]
+target = ["text:Primary", "the primary button"]
 `;
 
   /** The sidecar lock path the runner derives for a flow (mirrors defaultLockPath). */
@@ -1077,7 +1078,7 @@ target = ["text:Primary", "click the primary button"]
     const lock = emptyLock("test.lock", computeSourceHash(CLICK_FLOW), "lock manager");
     lock.targets.push({
       step: "act",
-      target: "the primary button",
+      target: describeBoundTarget(["text:Primary", "the primary button"])!,
       // url_glob matches the run's page so L0 reaches the signature gate…
       match: { url_glob: "http://localhost:3000/*", sig: "text:STALE|aaa;struct:/x|bbb" },
       // …but the stored selector has drifted from what L1 now resolves.
@@ -1520,7 +1521,7 @@ target = "Save"
     expect(driver.callsTo("batch")).toHaveLength(1);
   });
 
-  test("a deterministic postcondition rescues an uncertain at-most-once dispatch without retry", async () => {
+  test("an already-true postcondition cannot rescue an uncertain at-most-once dispatch", async () => {
     const FLOW = `
 version = 1
 kind = "flow"
@@ -1567,8 +1568,8 @@ text = "Committed"
     );
 
     const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-    expect(result.summary.verdict).toBe("passed");
-    expect(result.summary.steps[0]?.transportAmbiguous).toBe(true);
+    expect(result.summary.verdict).toBe("inconclusive");
+    expect(result.summary.steps[0]).toMatchObject({ ok: false, dispatchState: "uncertain" });
     expect(driver.callsTo("batch")).toHaveLength(1);
   });
 });
@@ -1880,10 +1881,11 @@ id="required-check"
 do="assert"
 assert=[{type="url",url="https://example.test/missing",match="exact",timeout_ms=1}]
 `);
-  const driver = new MockDriver().setSnapshot(makeSnapshot({ url: "https://example.test/ready" }));
+  const driver = new MockDriver().setSnapshot(makeSnapshot({ url: "https://example.test/source" }));
   const goto = driver.goto.bind(driver);
   driver.goto = async (url, options) => {
     await goto(url, options);
+    driver.setSnapshot(makeSnapshot({ url }));
     throw new NavigationFailure(new Error("settle timeout"), 2000, "settle");
   };
   const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));

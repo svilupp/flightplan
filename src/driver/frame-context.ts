@@ -163,17 +163,8 @@ export class FrameContext {
     try {
       return await work();
     } finally {
-      await this.restoreAfterEval(previous);
-    }
-  }
-
-  private async restoreAfterEval(path: FrameSelection[]): Promise<void> {
-    try {
-      if (path.length) await this.restore(path);
+      if (previous.length) await this.restore(previous);
       else await this.leave();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw Object.assign(new Error(message, { cause: error }), { dispatchState: "uncertain" });
     }
   }
 
