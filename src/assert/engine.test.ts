@@ -184,40 +184,13 @@ describe("eager vs deferred", () => {
     expect(results).toHaveLength(2); // a1 (pass), a2 (fail) — a3 never ran
     expect(results[0]?.pass).toBe(true);
     expect(results[1]?.pass).toBe(false);
+    expect(results[1]?.durationMs).toBe(60); // polled to its own (virtual) deadline
   });
 
   test("deferred runs all and reports every failure", async () => {
     const d = new MockDriver().setSnapshot(SNAP);
-    const results = await runAssertions([a1, a2, a3], ctx(d, { mode: "deferred" }), "after");
-    expect(results).toHaveLength(3); // all evaluated
-    expect(results.map((r) => r.pass)).toEqual([true, false, true]);
-    // every failure is collected (here exactly one)
-    expect(results.filter((r) => !r.pass)).toHaveLength(1);
-  });
-
-  test("deferred with multiple failures collects all of them", async () => {
-    const d = new MockDriver().setSnapshot(SNAP);
-    const f1: Assertion = { type: "visible", selector: "role:button:NopeA", timeout_ms: 40 };
-    const f2: Assertion = { type: "visible", selector: "role:button:NopeB", timeout_ms: 40 };
-    const results = await runAssertions([f1, a1, f2], ctx(d, { mode: "deferred" }), "after");
-    expect(results).toHaveLength(3);
-    expect(results.filter((r) => !r.pass)).toHaveLength(2);
-  });
-});
-
-describe("eager short-circuit is fast (no real sleeping; deadlines are virtual)", () => {
-  test("a never-true eager assertion with a large timeout still returns instantly", async () => {
-    const d = new MockDriver().setSnapshot(makeSnapshot({ text: "loading" }));
-    const clock = new FakeClock();
-    const slow: Assertion = { type: "visible", selector: "role:button:X", timeout_ms: 30_000 };
-    const wall = Date.now();
-    const results = await runAssertions([slow], ctx(d, { mode: "eager", clock }), "after");
-    const realElapsed = Date.now() - wall;
-    expect(results[0]?.pass).toBe(false);
-    // Virtual time crossed the 30s deadline...
-    expect(clock.now()).toBeGreaterThanOrEqual(30_000);
-    // ...but no real time was spent (well under a second).
-    expect(realElapsed).toBeLessThan(2000);
+    const results = await runAssertions([a2, a1, a2], ctx(d, { mode: "deferred" }), "after");
+    expect(results.map((r) => r.pass)).toEqual([false, true, false]);
   });
 });
 

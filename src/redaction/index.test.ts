@@ -6,7 +6,7 @@
 
 import { describe, expect, test } from "bun:test";
 import type { Step } from "../flow/types.ts";
-import { createRedactor, DEFAULT_PII_PATTERNS, gatherSecretValues, REDACTED } from "./index.ts";
+import { createRedactor, gatherSecretValues, REDACTED } from "./index.ts";
 
 const fill = (over: Partial<Step> = {}): Step =>
   ({ id: "s1", do: "fill", target: "Password", value: "hunter2", ...over }) as Step;
@@ -55,10 +55,6 @@ describe("createRedactor — PII patterns (gated on maskText)", () => {
     const r = createRedactor({ maskText: true });
     const prose = "Click the Create Order button and confirm the modal.";
     expect(r.redactText(prose)).toBe(prose);
-  });
-
-  test("DEFAULT_PII_PATTERNS is exported and non-empty", () => {
-    expect(DEFAULT_PII_PATTERNS.length).toBeGreaterThan(0);
   });
 });
 

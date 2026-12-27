@@ -128,14 +128,16 @@ test("cancellation during image response blocks dispatch", async () => {
   await f.rt.hooks.resolveL3!(step, prior, { driver: f.driver, now: Date.now });
   expect(f.counts().dispatches).toBe(0);
 });
-test("batch maps each step independently and keeps run budgets", async () => {
-  const f = fixture();
-  const results = await f.rt.hooks.resolveBatchL3!([step, { ...step, id: "visual2" }], {
-    driver: f.driver,
-    now: Date.now,
+test("JEV visual steps are never batched, even with a vision model configured", () => {
+  const rt = createAiRuntime({
+    config: { ai: { classifier: "jev", jev: { profile: "visual", images: "allow" } } },
+    jevApiKey: "test",
+    generate: async () => {
+      throw new Error("must not call");
+    },
+    aiWriter: { emitAiCall() {} },
   });
-  expect(results.map((r) => r.ok)).toEqual([true, true]);
-  expect(f.counts()).toEqual({ dispatches: 2, captures: 1, calls: 2 });
+  expect("resolveBatchL3" in rt.hooks).toBe(false);
 });
 
 test("hung visual capture expires and late evidence cannot upload or dispatch", async () => {

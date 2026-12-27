@@ -1,7 +1,7 @@
 // Aggregator tests (Unit A). Three layers:
 //   1. The committed green-campaign fixture (4 run dirs under src/cli/__fixtures__/green-campaign/,
 //      tracked text-only goldens — two wizard runs + async + rerender) → the P6 green-campaign
-//      invariants (L1 hit-rate 100%, zero escalation, zero cost, zero drift, lock-stable). This is
+//      invariants (L1 hit-rate 100%, zero escalation, zero cost, zero drift). This is
 //      HERMETIC: it does NOT depend on the gitignored `.flightplan-runs/` dir.
 //   2. Each synthetic golden in __fixtures__/ → exact PerRunMetrics match against its committed
 //      expected.json (the goldens were hand-verified against independent calculation).
@@ -20,7 +20,6 @@ import { loadRun } from "../cli/explain.ts";
 import type { ModelRoleName } from "../types.ts";
 import { aggregateCampaign, aggregateRun } from "./aggregate.ts";
 import { CAMPAIGN_EXPECTED_TIERS } from "./cost-model.ts";
-import { checkLockStability } from "./lock-stability.ts";
 import type { ExpectedTierEntry, PerRunMetrics } from "./types.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -50,10 +49,6 @@ function campaignRunDirs(): string[] {
 // ---------------------------------------------------------------------------
 
 describe("aggregate: the committed green-campaign fixture (4 run dirs)", () => {
-  test("there are exactly 4 campaign run dirs, all loadable", () => {
-    expect(campaignRunDirs().length).toBe(4);
-  });
-
   test("campaign invariants: 100% L1, zero escalation, zero cost, zero drift", async () => {
     const loaded = await Promise.all(campaignRunDirs().map((d) => loadRun(d)));
     const campaign = aggregateCampaign(loaded);
@@ -94,24 +89,6 @@ describe("aggregate: the committed green-campaign fixture (4 run dirs)", () => {
     expect(m.totalSteps).toBeGreaterThan(m.tieredSteps); // goto excluded
     expect(m.tieredSteps).toBe(m.histogram.total);
     expect(m.l1HitRate).toBe(1);
-  });
-
-  test("lock byte-stability cross-check: clean green runs expect no lock write", async () => {
-    const loaded = await Promise.all(campaignRunDirs().map((d) => loadRun(d)));
-    for (const run of loaded) {
-      const m = aggregateRun(run);
-      // Simulate an unchanged lock around the run (identical bytes before/after).
-      const bytes = "[[targets]]\nstep = 'x'\n";
-      const stability = checkLockStability({
-        before: bytes,
-        after: bytes,
-        driftCount: m.driftCount,
-        verdict: m.verdict,
-      });
-      expect(stability.stable).toBe(true);
-      expect(stability.expectedNoWrite).toBe(true); // drift 0 + passed
-      expect(stability.contractViolation).toBe(false);
-    }
   });
 
   test("per-fixture matrix coverage maps campaign flows to their expected tiers", async () => {

@@ -1,30 +1,48 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { type LaunchedChrome, launch } from "chrome-launcher";
 import { JEV_ROUTES, renderJevFixture } from "../../examples/fixtures/jev.ts";
 import { jevOracle } from "../../examples/fixtures/jev-oracles.ts";
 import { BrowserPilotDriver } from "./browser-pilot-driver.ts";
+import { DEFAULT_CHROME_FLAGS } from "./connect-resolution.ts";
 
 const enabled = process.env.FLIGHTPLAN_BROWSER_INTEGRATION === "1";
 const browserTest = enabled ? test : test.skip;
+// Screenshots of a background tab can hang in headless Chrome on Linux and take the browser down.
+const captureTest = enabled && process.platform !== "linux" ? test : test.skip;
 let server: ReturnType<typeof Bun.serve>;
 let driver: BrowserPilotDriver;
+let chrome: LaunchedChrome | undefined;
+// These static pages never navigate again after load, so keep the optional settle wait short.
+const newDriver = () => new BrowserPilotDriver({ navTimeoutMs: 50, gotoTimeoutMs: 15_000 });
+let browserURL = process.env.FLIGHTPLAN_BROWSER_URL ?? "";
 beforeAll(async () => {
   if (!enabled) return;
   server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch: (req) =>
       new Response(renderJevFixture(new URL(req.url)), {
         headers: { "Content-Type": "text/html" },
       }),
   });
-  driver = new BrowserPilotDriver();
+  // Never fall back to localhost:9222, where a developer's own browser may be listening.
+  if (!browserURL) {
+    chrome = await launch({ chromeFlags: [...DEFAULT_CHROME_FLAGS] });
+    browserURL = `127.0.0.1:${chrome.port}`;
+  }
+  driver = newDriver();
   await driver.connect({
     mode: "attach",
-    browserURL: process.env.FLIGHTPLAN_BROWSER_URL ?? "localhost:9222",
+    browserURL,
   });
 }, 30_000);
 afterAll(async () => {
-  await driver?.teardown();
-  await server?.stop(true);
+  try {
+    await driver?.teardown();
+  } finally {
+    await chrome?.kill();
+    await server?.stop(true);
+  }
 });
 
 for (const route of JEV_ROUTES) {
@@ -37,9 +55,9 @@ for (const route of JEV_ROUTES) {
         if (oracle.target) {
           const result = await driver.batch(
             [{ action: "click", selector: `#${oracle.target}`, waitForNavigation: false }],
-            { timeout: 3000 },
+            { timeout: 15_000 },
           );
-          expect(result.steps[0]?.success).toBe(true);
+          expect(result.steps[0]).toMatchObject({ success: true });
         }
         expect((await driver.elementState("#result")).text).toBe(oracle.result);
         expect((await driver.elementState("#count")).text).toBe(String(oracle.dispatches));
@@ -87,7 +105,7 @@ browserTest(
         {
           connect: {
             mode: "attach",
-            browserURL: process.env.FLIGHTPLAN_BROWSER_URL ?? "localhost:9222",
+            browserURL,
           },
           ai: { enabled: true, classifier: "jev", jev: { profile: "text" } },
           run: { max_model_calls: 4, max_screenshots: 0, max_cost_usd: 0.01 },
@@ -122,7 +140,7 @@ browserTest(
         config,
         out: join(folder, "runs"),
         env: {},
-        driverFactory: () => new BrowserPilotDriver(),
+        driverFactory: newDriver,
         aiRuntimeFactory: (deps: Parameters<typeof createAiRuntime>[0]) =>
           createAiRuntime({ ...deps, jevApiKey: "fake", fetchFn }),
       };
@@ -147,7 +165,7 @@ browserTest(
   60_000,
 );
 
-browserTest(
+captureTest(
   "production capture proves geometry and rejects secret pixels",
   async () => {
     await driver.goto(`http://127.0.0.1:${server.port}/jev/baseline`);
@@ -173,7 +191,8 @@ for (const scenario of [
   "mutation_navigation",
   "diagnosis",
 ] as const) {
-  browserTest(
+  // Redacted pages are refused before any screenshot.
+  (scenario === "redaction" ? browserTest : captureTest)(
     `active visual ${scenario}: exact action or local refusal`,
     async () => {
       const { mkdtemp, rm } = await import("node:fs/promises");
@@ -183,7 +202,7 @@ for (const scenario of [
       const { createAiRuntime } = await import("../ai/runtime.ts");
       const { resolveConfigWithDefaults } = await import("../config/resolve.ts");
       const folder = await mkdtemp(join(tmpdir(), "jev-visual-browser-"));
-      const active = new BrowserPilotDriver();
+      const active = newDriver();
       const teardown = active.teardown.bind(active);
       active.teardown = async () => {};
       let calls = 0;
@@ -206,7 +225,7 @@ for (const scenario of [
           {
             connect: {
               mode: "attach",
-              browserURL: process.env.FLIGHTPLAN_BROWSER_URL ?? "localhost:9222",
+              browserURL,
             },
             ai: { enabled: true, classifier: "jev", jev: { profile: "visual", images: "allow" } },
             run: { max_model_calls: 2, max_screenshots: 1, max_cost_usd: 0.01 },
@@ -292,13 +311,13 @@ for (const scenario of [
   );
 }
 
-browserTest(
+captureTest(
   "mobile DPR2 capture records actual transform and refuses oversized frames",
   async () => {
-    const mobile = new BrowserPilotDriver();
+    const mobile = newDriver();
     await mobile.connect({
       mode: "attach",
-      browserURL: process.env.FLIGHTPLAN_BROWSER_URL ?? "localhost:9222",
+      browserURL,
     });
     const page = Reflect.get(mobile, "activePage") as {
       cdpClient: { send(method: string, params: Record<string, unknown>): Promise<unknown> };
@@ -339,13 +358,13 @@ browserTest(
   30_000,
 );
 
-browserTest(
+captureTest(
   "iframe refuses capture; navigation invalidates prior identity",
   async () => {
-    const local = new BrowserPilotDriver();
+    const local = newDriver();
     await local.connect({
       mode: "attach",
-      browserURL: process.env.FLIGHTPLAN_BROWSER_URL ?? "localhost:9222",
+      browserURL,
     });
     try {
       await local.goto(`http://127.0.0.1:${server.port}/jev/geometry?variant=iframe`);
@@ -364,10 +383,10 @@ browserTest(
 browserTest(
   "zoom refuses unknown viewport transform",
   async () => {
-    const local = new BrowserPilotDriver();
+    const local = newDriver();
     await local.connect({
       mode: "attach",
-      browserURL: process.env.FLIGHTPLAN_BROWSER_URL ?? "localhost:9222",
+      browserURL,
     });
     try {
       await local.goto(`http://127.0.0.1:${server.port}/jev/baseline`);

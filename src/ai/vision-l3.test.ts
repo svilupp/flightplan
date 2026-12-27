@@ -151,117 +151,42 @@ describe("resolveBatchL3 — ≥2 same-page vision targets resolve in a single c
 // (b) Malformed / partial batch → per-target fallback to single-call-per-target
 // ---------------------------------------------------------------------------
 
-describe("resolveBatchL3 — malformed / partial batch triggers per-target fallback", () => {
-  test("a fully malformed batch response falls back to N single vision calls", async () => {
-    const d = twoIconPage();
-    d.setScreenshot("SHOT"); // used by the batch call AND each fallback single call
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Save")); // fallback A acts
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Delete")); // fallback B acts
+describe("resolveBatchL3 — a malformed / partial batch never acts on an unanswered target", () => {
+  const good = { key: "s1", decision: "pick", index: 0, confidence: 0.95 };
+  const fallback = { output: { decision: "pick", index: 0, confidence: 0.9 } };
 
-    const sink = new RecordingSink();
-    // Response 1: garbage (schema-invalid → the batch call throws inside aiCall.parse).
-    // Responses 2 & 3: valid single-target picks for the two fallback calls.
-    const { fn, calls } = makeFakeGenerate([
-      { output: { totally: "wrong", not: "picks" } }, // malformed batch
-      { output: { decision: "pick", index: 0, confidence: 0.9 } }, // fallback single A
-      { output: { decision: "pick", index: 0, confidence: 0.9 } }, // fallback single B
-    ]);
-    const { rt } = buildVisionRuntime(fn, sink);
+  for (const [name, output, purposes] of [
+    ["malformed response: the first target uses its own call", { totally: "wrong" }, ["vision:s1"]],
+    ["missing second key", { picks: [good] }, ["vision-batch:s1,s2"]],
+    [
+      "off-contract second pick",
+      { picks: [good, { key: "s2", decision: "not-a-valid-decision", index: 0 }] },
+      ["vision-batch:s1,s2"],
+    ],
+    [
+      "second target given up",
+      { picks: [good, { key: "s2", decision: "give_up", reason: "no match" }] },
+      ["vision-batch:s1,s2"],
+    ],
+  ] as const) {
+    test(`${name}; the second is left for its own turn`, async () => {
+      const d = twoIconPage();
+      d.setBatchResult(makeSuccessBatch("role:button:Save"));
+      const sink = new RecordingSink();
+      const { rt } = buildVisionRuntime(makeFakeGenerate([{ output }, fallback]).fn, sink);
 
-    const execs = await resolveBatchL3(
-      rt,
-      [clickStep("s1", "save disk icon"), clickStep("s2", "trash icon")],
-      ctxFor(d),
-    );
+      const execs = await resolveBatchL3(
+        rt,
+        [clickStep("s1", "save disk icon"), clickStep("s2", "trash icon")],
+        ctxFor(d),
+      );
 
-    expect(execs).toHaveLength(2);
-    expect(execs.every((e) => e.ok && e.tier === "L3")).toBe(true);
-    expect(execs[0]!.pinnedLabel).toBe("Save");
-    expect(execs[1]!.pinnedLabel).toBe("Delete");
-
-    // 3 model calls total: 1 (failed batch) + 2 (per-target fallback singles).
-    expect(calls).toHaveLength(3);
-    // Fallback singles use the single-target purpose (vision:<id>), NOT the batch purpose.
-    const purposes = sink.events.map((e) => e.purpose);
-    expect(purposes).toContain("vision:s1");
-    expect(purposes).toContain("vision:s2");
-  });
-
-  test("a PARTIAL batch answers one target and falls back only for the missing key", async () => {
-    const d = twoIconPage();
-    d.setScreenshot("SHOT");
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Save")); // s1 acts from the batch pick
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Delete")); // s2 acts from the fallback single
-
-    const sink = new RecordingSink();
-    // Batch answers s1 only (s2 missing). Second response is the s2 fallback single.
-    const { fn, calls } = makeFakeGenerate([
-      { output: { picks: [{ key: "s1", decision: "pick", index: 0, confidence: 0.95 }] } },
-      { output: { decision: "pick", index: 0, confidence: 0.9 } }, // s2 fallback single
-    ]);
-    const { rt } = buildVisionRuntime(fn, sink);
-
-    const execs = await resolveBatchL3(
-      rt,
-      [clickStep("s1", "save disk icon"), clickStep("s2", "trash icon")],
-      ctxFor(d),
-    );
-
-    expect(execs).toHaveLength(2);
-    expect(execs.every((e) => e.ok && e.tier === "L3")).toBe(true);
-    expect(execs[0]!.pinnedLabel).toBe("Save");
-    expect(execs[1]!.pinnedLabel).toBe("Delete");
-
-    // 2 model calls: the batch (answered s1) + one fallback single (s2).
-    expect(calls).toHaveLength(2);
-    const purposes = sink.events.map((e) => e.purpose);
-    expect(purposes).toContain("vision-batch:s1,s2");
-    expect(purposes).toContain("vision:s2");
-    expect(purposes).not.toContain("vision:s1"); // s1 never needed a fallback
-    // Two screenshots total: 1 batch + 1 fallback single (s2).
-    expect(d.callsTo("screenshot")).toHaveLength(2);
-  });
-
-  test("a schema-invalid pick is dropped per-target (its well-formed siblings resolve from the batch)", async () => {
-    const d = twoIconPage();
-    d.setScreenshot("SHOT"); // shared batch shot + one for the s2 fallback single
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Save")); // s1 acts from the batch pick
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Delete")); // s2 acts from the fallback single
-
-    const sink = new RecordingSink();
-    // s1 is a well-formed pick; s2 is OFF-CONTRACT (invalid `decision`). The pre-fix strict schema
-    // would have rejected the WHOLE batch → both fall back; now only s2 is dropped + falls back.
-    const { fn, calls } = makeFakeGenerate([
-      {
-        output: {
-          picks: [
-            { key: "s1", decision: "pick", index: 0, confidence: 0.95 },
-            { key: "s2", decision: "not-a-valid-decision", index: 0 },
-          ],
-        },
-      },
-      { output: { decision: "pick", index: 0, confidence: 0.9 } }, // s2 fallback single
-    ]);
-    const { rt } = buildVisionRuntime(fn, sink);
-
-    const execs = await resolveBatchL3(
-      rt,
-      [clickStep("s1", "save disk icon"), clickStep("s2", "trash icon")],
-      ctxFor(d),
-    );
-
-    expect(execs).toHaveLength(2);
-    expect(execs.every((e) => e.ok && e.tier === "L3")).toBe(true);
-    expect(execs[0]!.pinnedLabel).toBe("Save");
-    expect(execs[1]!.pinnedLabel).toBe("Delete");
-
-    // The bad pick did NOT throw the whole batch: s1 resolved from the batch, only s2 fell back.
-    expect(calls).toHaveLength(2);
-    const purposes = sink.events.map((e) => e.purpose);
-    expect(purposes).toContain("vision-batch:s1,s2"); // the batch call succeeded (lenient envelope)
-    expect(purposes).toContain("vision:s2"); // only s2 needed a per-target fallback
-    expect(purposes).not.toContain("vision:s1"); // s1 never fell back
-  });
+      expect(execs).toHaveLength(1);
+      expect(execs[0]).toMatchObject({ ok: true, tier: "L3", pinnedLabel: "Save" });
+      expect(d.callsTo("batch")).toHaveLength(1);
+      expect(sink.events.map((event) => event.purpose)).toEqual([...purposes]);
+    });
+  }
 
   test("a duplicated key is treated as unanswered and falls back", async () => {
     const d = twoIconPage();
@@ -304,6 +229,65 @@ describe("resolveBatchL3 — malformed / partial batch triggers per-target fallb
 // ---------------------------------------------------------------------------
 
 describe("resolveBatchL3 — degrade + escalate", () => {
+  test("an at_most_once first step is resolved alone", async () => {
+    const d = twoIconPage();
+    const { fn, calls } = makeFakeGenerate([
+      { output: { decision: "pick", index: 0, confidence: 0.9 } },
+    ]);
+    const { rt } = buildVisionRuntime(fn, new RecordingSink());
+    const first = { ...clickStep("s1", "save disk icon"), effect: "at_most_once" } as Step;
+    const execs = await resolveBatchL3(rt, [first, clickStep("s2", "trash icon")], ctxFor(d));
+    expect(execs).toHaveLength(1);
+    expect(d.callsTo("batch")).toHaveLength(1);
+    expect(calls).toHaveLength(1); // no shared call was made for the group
+  });
+
+  const rows = (...refs: string[]) =>
+    refs.map((ref) => makeRankedCandidate({ ref, role: "button", name: "Save" }));
+
+  test("a later pick is checked against the candidates the model was shown", async () => {
+    const d = twoIconPage();
+    d.setSnapshot(
+      makeSnapshot({
+        interactiveElements: ["e1", "e2", "e3"].map((ref) =>
+          makeInteractiveElement({ ref, role: "button", name: "Save" }),
+        ),
+      }),
+    );
+    d.onBatch((steps) => makeSuccessBatch(String(steps[0]!.selector)));
+    // Number 1 was a hidden repeat of e2 when the model answered, and is offered only afterwards.
+    d.onResolveAll(() =>
+      d.callsTo("batch").length === 0 ? rows("e2", "e2", "e1") : rows("e3", "e2", "e1"),
+    );
+    const { fn } = makeFakeGenerate([
+      {
+        output: {
+          picks: [
+            { key: "s1", decision: "pick", index: 0, confidence: 0.9 },
+            { key: "s2", decision: "pick", index: 1, confidence: 0.9 },
+          ],
+        },
+      },
+    ]);
+    const { rt } = buildVisionRuntime(fn, new RecordingSink());
+    const steps = [clickStep("s1", "save disk icon"), clickStep("s2", "save icon")];
+    expect(await resolveBatchL3(rt, steps, ctxFor(d))).toHaveLength(1);
+    expect(d.callsTo("batch")).toHaveLength(1);
+  });
+
+  test("a number the model was not offered is refused", async () => {
+    const d = twoIconPage();
+    // Two rows for e1: the packet offers 0 and 2 only.
+    d.onResolveAll(() =>
+      ["e1", "e1", "e2"].map((ref) => makeRankedCandidate({ ref, role: "button", name: ref })),
+    );
+    const { fn } = makeFakeGenerate([{ output: { decision: "pick", index: 1, confidence: 0.9 } }]);
+    const { rt } = buildVisionRuntime(fn, new RecordingSink());
+    const [exec] = await resolveBatchL3(rt, [clickStep("s1", "save disk icon")], ctxFor(d));
+    expect(exec).toMatchObject({ ok: false, escalate: true });
+    expect(d.callsTo("batch")).toHaveLength(0);
+  });
+
   test("a single-step group degrades to one single-target vision call", async () => {
     const d = twoIconPage();
     d.setScreenshot("SHOT");
@@ -323,36 +307,42 @@ describe("resolveBatchL3 — degrade + escalate", () => {
     expect(sink.events[0]!.purpose).toBe("vision:s1"); // single, not batch
   });
 
-  test("a batch pick below confidence escalates that target (still per-target)", async () => {
-    const d = twoIconPage();
-    d.enqueueScreenshot("SHOT");
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Save")); // s1 acts
+  const weak = { decision: "pick", index: 0, confidence: 0.3 };
 
-    const sink = new RecordingSink();
-    const { fn } = makeFakeGenerate([
+  for (const [name, ids, output] of [
+    ["single", ["s1"], weak],
+    [
+      "batch",
+      ["s1", "s2"],
       {
-        output: {
-          picks: [
-            { key: "s1", decision: "pick", index: 0, confidence: 0.95 },
-            { key: "s2", decision: "give_up", reason: "no match" },
-          ],
-        },
+        picks: [
+          { key: "s1", decision: "pick", index: 0, confidence: 0.95 },
+          { key: "s2", ...weak },
+        ],
       },
-    ]);
-    const { rt } = buildVisionRuntime(fn, sink);
+    ],
+  ] as const) {
+    test(`a ${name} pick below the confidence threshold never acts`, async () => {
+      const d = twoIconPage();
+      d.setBatchResult(makeSuccessBatch("role:button:Save"));
+      const { rt } = buildVisionRuntime(makeFakeGenerate([{ output }]).fn, new RecordingSink());
 
-    const execs = await resolveBatchL3(
-      rt,
-      [clickStep("s1", "save disk icon"), clickStep("s2", "trash icon")],
-      ctxFor(d),
-    );
+      const execs = await resolveBatchL3(
+        rt,
+        ids.map((id) => clickStep(id, id === "s1" ? "save disk icon" : "trash icon")),
+        ctxFor(d),
+      );
 
-    expect(execs[0]!.ok).toBe(true);
-    expect(execs[0]!.tier).toBe("L3");
-    expect(execs[1]!.ok).toBe(false);
-    expect(execs[1]!.escalate).toBe(true);
-    expect(execs[1]!.tier).toBe("L3");
-  });
+      // The first target escalates. A later one is left for its own turn.
+      expect(execs).toHaveLength(1);
+      expect(execs[0]!.ok).toBe(ids.length > 1);
+      if (ids.length === 1) {
+        expect(execs[0]).toMatchObject({ escalate: true, dispatchState: "not_dispatched" });
+        expect(execs[0]!.error).toContain("confidence 0.3");
+      }
+      expect(d.callsTo("batch")).toHaveLength(ids.length - 1);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -395,17 +385,13 @@ describe("resolveVisionBatch (orchestrator) — one L3 attempt per target + L4 f
   test("an escalating batched target climbs to the L4 advisor when wired", async () => {
     const d = twoIconPage();
     d.enqueueScreenshot("SHOT");
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Save")); // s1 acts (batch pick)
 
     const sink = new RecordingSink();
-    // s2 gives up in the batch → escalates → the wired classifyL4 stub classifies it.
+    // s1 gives up in the batch → escalates → the wired classifyL4 stub classifies it.
     const { fn } = makeFakeGenerate([
       {
         output: {
-          picks: [
-            { key: "s1", decision: "pick", index: 0, confidence: 0.95 },
-            { key: "s2", decision: "give_up", reason: "no match" },
-          ],
+          picks: [{ key: "s1", decision: "give_up", reason: "no match" }],
         },
       },
     ]);
@@ -421,16 +407,17 @@ describe("resolveVisionBatch (orchestrator) — one L3 attempt per target + L4 f
       return { ok: false, tier: "L4", escalate: false, advisory: { kind: "flake", reason: "x" } };
     };
 
-    const steps = [clickStep("s1", "save disk icon"), clickStep("s2", "trash icon")];
-    const results = await resolveVisionBatch(steps, ctxFor(d, { classifyL4 }), (ss, c) =>
-      resolveBatchL3(rt, ss, c),
+    // s2 was never sent, so it gets neither a result nor an advisor call.
+    const results = await resolveVisionBatch(
+      [clickStep("s1", "save disk icon"), clickStep("s2", "trash icon")],
+      ctxFor(d, { classifyL4 }),
+      (ss, c) => resolveBatchL3(rt, ss, c),
     );
 
-    expect(l4Calls).toBe(1); // only the escalating target hit L4
-    expect(results[0]!.execution.tier).toBe("L3");
-    expect(results[0]!.attempts).toHaveLength(1);
-    // The escalating target has an L3 attempt then an L4 attempt.
-    expect(results[1]!.attempts.map((a) => a.tier)).toEqual(["L3", "L4"]);
-    expect(results[1]!.execution.tier).toBe("L4");
+    expect(results).toHaveLength(1);
+    expect(l4Calls).toBe(1);
+    expect(results[0]!.attempts.map((a) => a.tier)).toEqual(["L3", "L4"]);
+    expect(results[0]!.execution.tier).toBe("L4");
+    expect(d.callsTo("batch")).toHaveLength(0);
   });
 });

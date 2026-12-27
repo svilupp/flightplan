@@ -13,131 +13,44 @@ function fakeChooser(kind: "jev" | "llm"): CandidateChooser {
 }
 
 describe("resolveChooserChain", () => {
-  test('"auto" with both keys: JEV then LLM then heuristic', () => {
-    const chain = resolveChooserChain({
-      classifier: "auto",
-      jevAvailable: true,
+  const chainFor = (
+    classifier: "auto" | "heuristic" | "jev" | "llm",
+    jevAvailable: boolean,
+    llmAvailable: boolean,
+  ) =>
+    resolveChooserChain({
+      classifier,
+      jevAvailable,
       jevKeyEnv: "TYPESAFE_API_KEY",
-      llmAvailable: true,
+      llmAvailable,
       makeJev: () => fakeChooser("jev"),
       makeLlm: () => fakeChooser("llm"),
     });
-    expect(chain.map((c) => c.kind)).toEqual(["jev", "llm", "heuristic"]);
-  });
 
-  test('"auto" with only the JEV key: JEV then heuristic', () => {
-    const chain = resolveChooserChain({
-      classifier: "auto",
-      jevAvailable: true,
-      jevKeyEnv: "TYPESAFE_API_KEY",
-      llmAvailable: false,
-      makeJev: () => fakeChooser("jev"),
-      makeLlm: () => fakeChooser("llm"),
-    });
-    expect(chain.map((c) => c.kind)).toEqual(["jev", "heuristic"]);
-  });
+  test.each([
+    { classifier: "auto", jev: true, llm: true, chain: ["jev", "llm", "heuristic"] },
+    { classifier: "auto", jev: true, llm: false, chain: ["jev", "heuristic"] },
+    { classifier: "auto", jev: false, llm: true, chain: ["llm", "heuristic"] },
+    { classifier: "auto", jev: false, llm: false, chain: ["heuristic"] },
+    // An explicit classifier is exactly that chooser, whatever other keys are present.
+    { classifier: "heuristic", jev: true, llm: true, chain: ["heuristic"] },
+    { classifier: "jev", jev: true, llm: true, chain: ["jev"] },
+    { classifier: "llm", jev: false, llm: true, chain: ["llm"] },
+  ] as const)(
+    "$classifier with jev=$jev llm=$llm gives $chain",
+    ({ classifier, jev, llm, chain }) => {
+      expect(chainFor(classifier, jev, llm).map((c) => c.kind)).toEqual([...chain]);
+    },
+  );
 
-  test('"auto" with only the LLM key: LLM then heuristic', () => {
-    const chain = resolveChooserChain({
-      classifier: "auto",
-      jevAvailable: false,
-      jevKeyEnv: "TYPESAFE_API_KEY",
-      llmAvailable: true,
-      makeJev: () => fakeChooser("jev"),
-      makeLlm: () => fakeChooser("llm"),
-    });
-    expect(chain.map((c) => c.kind)).toEqual(["llm", "heuristic"]);
-  });
-
-  test('"auto" with zero keys still ends in the heuristic terminal rung', () => {
-    const chain = resolveChooserChain({
-      classifier: "auto",
-      jevAvailable: false,
-      jevKeyEnv: "TYPESAFE_API_KEY",
-      llmAvailable: false,
-      makeJev: () => fakeChooser("jev"),
-      makeLlm: () => fakeChooser("llm"),
-    });
-    expect(chain.map((c) => c.kind)).toEqual(["heuristic"]);
-  });
-
-  test('"heuristic" is always exactly [HeuristicChooser], regardless of key availability', () => {
-    const chain = resolveChooserChain({
-      classifier: "heuristic",
-      jevAvailable: true,
-      jevKeyEnv: "TYPESAFE_API_KEY",
-      llmAvailable: true,
-      makeJev: () => fakeChooser("jev"),
-      makeLlm: () => fakeChooser("llm"),
-    });
-    expect(chain).toHaveLength(1);
-    expect(chain[0]).toBeInstanceOf(HeuristicChooser);
-  });
-
-  test('explicit "jev" with the key present: exactly [JevChooser]', () => {
-    const chain = resolveChooserChain({
-      classifier: "jev",
-      jevAvailable: true,
-      jevKeyEnv: "TYPESAFE_API_KEY",
-      llmAvailable: true,
-      makeJev: () => fakeChooser("jev"),
-      makeLlm: () => fakeChooser("llm"),
-    });
-    expect(chain.map((c) => c.kind)).toEqual(["jev"]);
-  });
-
-  test('explicit "jev" with the key MISSING throws ClassifierConfigError naming the env NAME', () => {
-    expect(() =>
-      resolveChooserChain({
-        classifier: "jev",
-        jevAvailable: false,
-        jevKeyEnv: "TYPESAFE_API_KEY",
-        llmAvailable: true,
-        makeJev: () => fakeChooser("jev"),
-        makeLlm: () => fakeChooser("llm"),
-      }),
-    ).toThrow(ClassifierConfigError);
-    try {
-      resolveChooserChain({
-        classifier: "jev",
-        jevAvailable: false,
-        jevKeyEnv: "TYPESAFE_API_KEY",
-        llmAvailable: true,
-        makeJev: () => fakeChooser("jev"),
-        makeLlm: () => fakeChooser("llm"),
-      });
-      expect.unreachable();
-    } catch (err) {
-      expect(err).toBeInstanceOf(ClassifierConfigError);
-      expect((err as Error).message).toContain("TYPESAFE_API_KEY");
-      // never leaks a value, only the env NAME
-      expect((err as Error).message).not.toMatch(/sk-|Bearer/i);
-    }
+  test('explicit "jev" without its key names the env NAME, never a value', () => {
+    expect(() => chainFor("jev", false, true)).toThrow(ClassifierConfigError);
+    expect(() => chainFor("jev", false, true)).toThrow("TYPESAFE_API_KEY");
+    expect(() => chainFor("jev", false, true)).not.toThrow(/sk-|Bearer/i);
   });
 
   test('explicit "llm" with no generative provider throws ClassifierConfigError', () => {
-    expect(() =>
-      resolveChooserChain({
-        classifier: "llm",
-        jevAvailable: true,
-        jevKeyEnv: "TYPESAFE_API_KEY",
-        llmAvailable: false,
-        makeJev: () => fakeChooser("jev"),
-        makeLlm: () => fakeChooser("llm"),
-      }),
-    ).toThrow(ClassifierConfigError);
-  });
-
-  test('explicit "llm" with a provider present: exactly [LlmChooser]', () => {
-    const chain = resolveChooserChain({
-      classifier: "llm",
-      jevAvailable: false,
-      jevKeyEnv: "TYPESAFE_API_KEY",
-      llmAvailable: true,
-      makeJev: () => fakeChooser("jev"),
-      makeLlm: () => fakeChooser("llm"),
-    });
-    expect(chain.map((c) => c.kind)).toEqual(["llm"]);
+    expect(() => chainFor("llm", true, false)).toThrow(ClassifierConfigError);
   });
 });
 

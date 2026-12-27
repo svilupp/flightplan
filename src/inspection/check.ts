@@ -102,6 +102,7 @@ export async function checkFlow(options: {
           { ...assertion, timeout_ms: 0 },
           { driver, defaultTimeoutMs: 0, mode: "deferred", failOnAssertion: true },
         );
+        if (result.outcome === "unknown") throw new Error("entry evidence changed while reading");
         report.items.push({
           code: "ENTRY_CONDITION",
           status: result.pass ? "verified" : "failed",

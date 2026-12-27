@@ -4,13 +4,12 @@ import { describe, expect, test } from "bun:test";
 import type { ConnectConfig } from "../config/types.ts";
 import { MOCK_PAGE_HANDLE, MockDriver } from "./mock-driver.ts";
 import {
-  makeFailureBatch,
   makeInteractiveElement,
+  makeRankedCandidate,
   makeSnapshot,
   makeStepResult,
   makeSuccessBatch,
 } from "./mock-fixtures.ts";
-import { selectorUsedToStrategy } from "./selector-strategy.ts";
 import type { BatchResult, BatchStep } from "./types.ts";
 
 describe("MockDriver — lifecycle + call recording", () => {
@@ -132,21 +131,18 @@ describe("MockDriver — scripted snapshots", () => {
     expect((await d.snapshot()).url).toBe("def");
   });
 
-  test("interactiveElements carry role + accessible name (+ attributes) for L1", async () => {
-    const snap = makeSnapshot({
-      interactiveElements: [
-        makeInteractiveElement({ ref: "e1", role: "button", name: "Create order" }),
-        makeInteractiveElement({ ref: "e2", role: "textbox", name: "Email", value: "" }),
-      ],
-    });
-    const d = new MockDriver().setSnapshot(snap);
-    const got = await d.snapshot();
-    expect(got.interactiveElements[0]).toMatchObject({
+  test("attributes are present only when the snapshot asks for them", async () => {
+    const element = makeInteractiveElement({
       ref: "e1",
       role: "button",
-      name: "Create order",
+      name: "Save",
+      attributes: { "data-testid": "save" },
     });
-    expect(got.interactiveElements[1]?.role).toBe("textbox");
+    const d = new MockDriver().setSnapshot(makeSnapshot({ interactiveElements: [element] }));
+    expect((await d.snapshot({ attributes: true })).interactiveElements).toEqual([element]);
+    const [lean] = (await d.snapshot()).interactiveElements;
+    expect(lean?.attributes).toBeUndefined();
+    expect(lean?.name).toBe("Save");
   });
 
   test("onSnapshot provider takes precedence and sees the roles opt", async () => {
@@ -161,35 +157,6 @@ describe("MockDriver — scripted batch results (the escalation signals)", () =>
     const r = makeSuccessBatch("[data-testid='go']");
     const d = new MockDriver().setBatchResult(r);
     expect(await d.batch([{ action: "click", selector: "x" }])).toBe(r);
-  });
-
-  test("simulate 'L1 strategy testid wins' via selectorUsed", async () => {
-    const r = makeSuccessBatch("[data-testid='create-order']");
-    const d = new MockDriver().enqueueBatchResult(r);
-    const got = await d.batch([{ action: "click", selector: ["[data-testid='create-order']"] }]);
-    const used = got.steps[0]?.selectorUsed;
-    expect(used).toBe("[data-testid='create-order']");
-    expect(selectorUsedToStrategy(used ?? "")).toBe("testid");
-  });
-
-  test("simulate 'all strategies fail with failureReason=covered' + coveringElement", async () => {
-    const r = makeFailureBatch("covered", {
-      coveringElement: { tag: "div", className: "fixture-cookie-banner" },
-    });
-    const d = new MockDriver().enqueueBatchResult(r);
-    const got = await d.batch([{ action: "click", selector: "#blocked" }]);
-    expect(got.success).toBe(false);
-    expect(got.steps[0]?.failureReason).toBe("covered");
-    expect(got.steps[0]?.coveringElement).toEqual({
-      tag: "div",
-      className: "fixture-cookie-banner",
-    });
-  });
-
-  test("simulate a 'disabled' decoy failure", async () => {
-    const d = new MockDriver().enqueueBatchResult(makeFailureBatch("disabled"));
-    const got = await d.batch([{ action: "click", selector: "#decoy" }]);
-    expect(got.steps[0]?.failureReason).toBe("disabled");
   });
 
   test("onBatch provider sees the steps and call index", async () => {
@@ -287,12 +254,16 @@ describe("MockDriver — signatures + screenshots", () => {
     expect(await d.captureStateSignature()).toBe("u|def");
   });
 
-  test("signature mismatch scenario (for L0 cache gate tests)", async () => {
+  test("structure and text signatures use independent defaults and queues", async () => {
     const d = new MockDriver()
-      .enqueueSignature("http://x/page|locked-hash") // matches lock
-      .enqueueSignature("http://x/page|DIFFERENT"); // mismatch → forces L1
-    expect(await d.captureStateSignature()).toBe("http://x/page|locked-hash");
-    expect(await d.captureStateSignature()).toBe("http://x/page|DIFFERENT");
+      .setSignature("text")
+      .setStructureSignature("struct")
+      .enqueueSignature("t1")
+      .enqueueStructureSignature("s1");
+    expect(await d.captureStateSignature({ mode: "structure" })).toBe("s1");
+    expect(await d.captureStateSignature({ mode: "structure" })).toBe("struct");
+    expect(await d.captureStateSignature()).toBe("t1");
+    expect(await d.captureStateSignature({ mode: "text" })).toBe("text");
   });
 
   test("screenshot default + queue", async () => {
@@ -342,6 +313,16 @@ describe('MockDriver — evalInFrame (do = "eval" escape hatch)', () => {
     d.reset();
     expect(await d.evalInFrame({ script: "x" })).toEqual({ ok: true, value: "kept" });
   });
+});
+
+test("MockDriver resolveAll: provider first, then queued results, then the default", async () => {
+  const save = makeRankedCandidate({ role: "button", name: "Save", score: 0.9 });
+  const submit = makeRankedCandidate({ role: "button", name: "Submit", score: 0.7 });
+  const d = new MockDriver().setResolveAll([submit]).enqueueResolveAll([save]);
+  expect(await d.resolveAll("x")).toEqual([save]);
+  expect(await d.resolveAll("x")).toEqual([submit]);
+  d.enqueueResolveAll([submit]).onResolveAll((intent) => (intent === "pick save" ? [save] : []));
+  expect(await d.resolveAll("pick save")).toEqual([save]);
 });
 
 describe("MockDriver — ref map round-trip", () => {

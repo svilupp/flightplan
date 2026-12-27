@@ -58,6 +58,14 @@ describe("executeLint", () => {
     expect(out.join("\n")).toContain("0 errors");
   });
 
+  test("a broken flow prints its rule and exits 1", async () => {
+    const { io, out } = makeIo();
+    await io.fs.writeTextFile("/virtual/flow.toml", FLOW_SOURCE.replace("goto", "teleport"));
+    const { exitCode } = await executeLint(["lint", "flow.toml"], io);
+    expect(exitCode).toBe(1);
+    expect(out.join("\n")).toContain("steps/supported-do");
+  });
+
   test("a bad flag is a usage error (exit 2)", async () => {
     const { io, err } = makeIo();
     const { exitCode } = await executeLint(["lint", "flow.toml", "--trials", "2"], io);

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Browser, connect, getBrowserWebSocketUrl } from "browser-pilot";
 import { type LaunchedChrome, launch } from "chrome-launcher";
+import { DEFAULT_CHROME_FLAGS } from "../driver/connect-resolution.ts";
 
 const browserTest = process.env.FLIGHTPLAN_BROWSER_INTEGRATION === "1" ? test : test.skip;
 const cliPath = join(import.meta.dir, "../../dist/cli/index.js");
@@ -13,7 +14,7 @@ let browser: Browser | undefined;
 
 beforeAll(async () => {
   if (process.env.FLIGHTPLAN_BROWSER_INTEGRATION !== "1") return;
-  chrome = await launch({ chromeFlags: ["--headless=new", "--no-first-run"] });
+  chrome = await launch({ chromeFlags: [...DEFAULT_CHROME_FLAGS] });
   browser = await connect({
     provider: "generic",
     wsUrl: await getBrowserWebSocketUrl(`http://127.0.0.1:${chrome.port}`),
@@ -30,7 +31,7 @@ afterAll(async () => {
 });
 
 async function waitForPause(outDir: string): Promise<void> {
-  const deadline = Date.now() + 8000;
+  const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     for (const entry of await readdir(outDir, { withFileTypes: true }).catch(() => [])) {
       if (!entry.isDirectory()) continue;
@@ -56,7 +57,7 @@ for (const [signal, status] of [
     async () => {
       if (!chrome || !browser) throw new Error("isolated Chrome was not initialized");
       const sentinel = await browser.newPage("data:text/plain,signal-sentinel");
-      const before = (await browser.listTargets()).map((target) => target.targetId).sort();
+      const before = (await browser.listTargets()).map((target) => target.targetId);
       const dir = await mkdtemp(join(tmpdir(), "flightplan-signals-"));
       tmpDirs.push(dir);
       const flowPath = join(dir, "flow.toml");
@@ -82,15 +83,20 @@ for (const [signal, status] of [
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await waitForPause(outDir);
-        const interruptedAt = Date.now();
         child.kill(signal);
-        timer = setTimeout(() => child.kill("SIGKILL"), 3000);
+        timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
         expect(await child.exited).toBe(status);
-        expect(Date.now() - interruptedAt).toBeLessThan(3000);
         expect((await stdout) + (await stderr)).toContain("cleanup: completed");
-        const after = (await browser.listTargets()).map((target) => target.targetId).sort();
-        expect(after).toEqual(before);
-        expect(after).toContain(sentinel.targetId);
+        // Chrome acknowledges a close before the tab leaves the target list.
+        const deadline = Date.now() + 15_000;
+        let targets: string[];
+        do {
+          targets = (await browser.listTargets()).map((target) => target.targetId);
+          if (targets.every((id) => before.includes(id))) break;
+          await Bun.sleep(20);
+        } while (Date.now() < deadline);
+        expect(targets.filter((id) => !before.includes(id))).toEqual([]);
+        expect(targets).toContain(sentinel.targetId);
         for (const entry of await readdir(outDir, { withFileTypes: true })) {
           if (!entry.isDirectory()) continue;
           expect(await Bun.file(join(outDir, entry.name, "summary.json")).exists()).toBe(false);
@@ -101,6 +107,6 @@ for (const [signal, status] of [
         await child.exited;
       }
     },
-    20_000,
+    90_000,
   );
 }

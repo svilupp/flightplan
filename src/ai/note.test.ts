@@ -182,31 +182,34 @@ describe("L2 resolver — note_in / note_out (DESIGN §4)", () => {
 });
 
 describe("L2 resolver — note confidence gate (PLAN_v003 §6 v003-4)", () => {
-  test("an UNCORROBORATED, low-confidence pick writes NO note (confident-but-wrong guard)", async () => {
+  // Every pick clears L2_MIN_CONFIDENCE (0.5) and is acted on. Its note persists only when the pick
+  // is corroborated (it agrees with the fuzzy #1, index 0) or reaches NOTE_CONFIDENCE_MIN (0.8).
+  test.each([
+    { label: "uncorroborated, mid confidence", index: 1, confidence: 0.6, kept: false },
+    { label: "corroborated, mid confidence", index: 0, confidence: 0.6, kept: true },
+    { label: "uncorroborated, high confidence", index: 1, confidence: 0.85, kept: true },
+  ])("$label: note kept = $kept", async ({ index, confidence, kept }) => {
+    const names = ["Save", "Save draft"];
     const d = new MockDriver();
     d.setSnapshot(
       makeSnapshot({
-        interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "button", name: "Save" }),
-          makeInteractiveElement({ ref: "e2", role: "button", name: "Save draft" }),
-        ],
+        interactiveElements: names.map((name, i) =>
+          makeInteractiveElement({ ref: `e${i + 1}`, role: "button", name }),
+        ),
       }),
     );
-    // Two candidates; the model picks the SECOND (index 1), so it does NOT agree with the
-    // deterministic fuzzy #1 → uncorroborated. Its confidence (0.6) clears L2_MIN_CONFIDENCE (0.5)
-    // so the pick is ACTED on, but is BELOW NOTE_CONFIDENCE_MIN (0.8) → not high-confidence either.
-    d.setResolveAll([
-      makeRankedCandidate({ ref: "e1", role: "button", name: "Save", score: 0.9 }),
-      makeRankedCandidate({ ref: "e2", role: "button", name: "Save draft", score: 0.8 }),
-    ]);
+    d.setResolveAll(
+      names.map((name, i) =>
+        makeRankedCandidate({ ref: `e${i + 1}`, role: "button", name, score: 0.9 - i * 0.1 }),
+      ),
+    );
     d.setSignature("http://x/save|sig");
     // The exact Save button is initially non-actionable, so the L2 pick supplies the result.
     d.enqueueBatchResult(makeFailureBatch("hidden"));
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Save draft")); // L2 acts
+    d.enqueueBatchResult(makeSuccessBatch(`role:button:${names[index]}`));
 
-    const { fn } = makeFakeGenerate([
-      { output: { decision: "pick", index: 1, confidence: 0.6, note: "SHOULD NOT PERSIST" } },
-    ]);
+    const note = "floppy-disk glyph, no testid";
+    const { fn } = makeFakeGenerate([{ output: { decision: "pick", index, confidence, note } }]);
     const rt = createAiRuntime({ config: {}, generate: fn, aiWriter: new RecordingSink() });
 
     const { execution } = await resolveStep(
@@ -216,71 +219,7 @@ describe("L2 resolver — note confidence gate (PLAN_v003 §6 v003-4)", () => {
 
     expect(execution.ok).toBe(true);
     expect(execution.tier).toBe("L2");
-    // The pick acted, but the note is dropped — nothing corroborated it and it was not high-conf.
-    expect(execution.note).toBeUndefined();
-  });
-
-  test("a CORROBORATED pick (model agrees with fuzzy #1) persists its note even at mid confidence", async () => {
-    const d = new MockDriver();
-    d.setSnapshot(
-      makeSnapshot({
-        interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Save" })],
-      }),
-    );
-    // The model picks index 0 — the deterministic fuzzy #1 with a real score → corroborated. Its
-    // confidence (0.6) is BELOW NOTE_CONFIDENCE_MIN, so corroboration alone must carry the note.
-    d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Save", score: 0.9 })]);
-    d.setSignature("http://x/save|sig");
-    d.enqueueBatchResult(makeFailureBatch("hidden"));
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Save"));
-
-    const NOTE_OUT = "floppy-disk glyph, no testid";
-    const { fn } = makeFakeGenerate([
-      { output: { decision: "pick", index: 0, confidence: 0.6, note: NOTE_OUT } },
-    ]);
-    const rt = createAiRuntime({ config: {}, generate: fn, aiWriter: new RecordingSink() });
-
-    const { execution } = await resolveStep(
-      clickStep(),
-      ctxFor(d, rt.hooks, fixedLockHook(undefined)),
-    );
-
-    expect(execution.ok).toBe(true);
-    expect(execution.note).toBe(NOTE_OUT);
-  });
-
-  test("a HIGH-CONFIDENCE but uncorroborated pick persists its note (confidence >= 0.8)", async () => {
-    const d = new MockDriver();
-    d.setSnapshot(
-      makeSnapshot({
-        interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "button", name: "Save" }),
-          makeInteractiveElement({ ref: "e2", role: "button", name: "Save draft" }),
-        ],
-      }),
-    );
-    // Model picks index 1 (NOT fuzzy #1 → uncorroborated) but with confidence 0.85 ≥ 0.8.
-    d.setResolveAll([
-      makeRankedCandidate({ ref: "e1", role: "button", name: "Save", score: 0.9 }),
-      makeRankedCandidate({ ref: "e2", role: "button", name: "Save draft", score: 0.8 }),
-    ]);
-    d.setSignature("http://x/save|sig");
-    d.enqueueBatchResult(makeFailureBatch("hidden"));
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Save draft"));
-
-    const NOTE_OUT = "prefer the draft action on this form";
-    const { fn } = makeFakeGenerate([
-      { output: { decision: "pick", index: 1, confidence: 0.85, note: NOTE_OUT } },
-    ]);
-    const rt = createAiRuntime({ config: {}, generate: fn, aiWriter: new RecordingSink() });
-
-    const { execution } = await resolveStep(
-      clickStep(),
-      ctxFor(d, rt.hooks, fixedLockHook(undefined)),
-    );
-
-    expect(execution.ok).toBe(true);
-    expect(execution.note).toBe(NOTE_OUT);
+    expect(execution.note).toBe(kept ? note : undefined);
   });
 });
 

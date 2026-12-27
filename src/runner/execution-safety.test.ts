@@ -58,11 +58,13 @@ test("runtime-expanded step IDs cannot hide an earlier protected dispatch from a
   const { driver, opts } = fixture(
     '[[steps]]\nid="rewind"\ndo="wait"\nms=0\ncapture={name="n",type="url"}\n' +
       '[[steps]]\nid="pay-${capture.n}"\ndo="press"\nkey="Enter"\neffect="at_most_once"\n' +
-      'assert=[{type="url",url="http://localhost:3000/",match="exact"}]\n' +
       '[[steps]]\nid="check"\ndo="wait"\nms=0\non_fail={goto="rewind",max=1}\n' +
       'assert=[{type="url",url="https://example.test/missing",match="exact",when="before",timeout_ms=1}]',
   );
   const result = await runFlow(opts);
+  // Only the check step fails, so the run really reaches its backward jump.
+  expect(result.summary.failed_step).toBe("check");
+  expect(result.summary.steps.map((s) => s.stepId)).toEqual(["rewind", "pay-about:blank", "check"]);
   expect(result.summary.verdict).toBe("failed");
   expect(driver.callsTo("press")).toHaveLength(1);
 });
@@ -135,15 +137,20 @@ for (const phase of ["before", "capture"] as const) {
   });
 }
 
-test("budget exhaustion retains its own inconclusive reason", async () => {
-  const { opts } = fixture('[[steps]]\nid="wait"\ndo="wait"\nms=0');
-  const result = await runFlow({
-    ...opts,
-    config: resolveConfigWithDefaults([{ run: { max_steps: 0 } }]),
+for (const max of [0, 1]) {
+  test(`max_steps ${max} stops before the next step and retains its own inconclusive reason`, async () => {
+    const { opts } = fixture(
+      '[[steps]]\nid="one"\ndo="wait"\nms=0\n[[steps]]\nid="two"\ndo="wait"\nms=0',
+    );
+    const result = await runFlow({
+      ...opts,
+      config: resolveConfigWithDefaults([{ run: { max_steps: max } }]),
+    });
+    expect(result.exitCode).toBe(3);
+    expect(result.summary.inconclusive_reason).toBe("budget exceeded: max_steps");
+    expect(result.summary.steps.map((s) => s.stepId)).toEqual(["one", "two"].slice(0, max));
   });
-  expect(result.exitCode).toBe(3);
-  expect(result.summary.inconclusive_reason).toBe("budget exceeded: max_steps");
-});
+}
 
 test("step IDs cannot escape the screenshot directory", async () => {
   const { driver, opts } = fixture('[[steps]]\nid="../../../../escape"\ndo="wait"\nms=0');
@@ -227,6 +234,73 @@ for (const before of ["true", "false", "unknown"] as const) {
     expect(opts.clock.now()).toBe(0);
     expect(result.summary.steps[0]?.dispatchState).toBe("uncertain");
   });
+}
+
+test("F4 page text that already matched cannot confirm an uncertain Save", async () => {
+  const { driver, opts } = fixture(write + 'assert=[{type="text",text="Committed"}]');
+  saveButton(driver);
+  driver.setSnapshot(
+    makeSnapshot({
+      text: "Committed",
+      interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Save" })],
+    }),
+  );
+  driver.setBatchResult(makeFailureBatch("timeout", { dispatchState: "uncertain" }));
+  const result = await runFlow(opts);
+  expect(result.summary.verdict).toBe("inconclusive");
+  expect(driver.callsTo("batch")).toHaveLength(1);
+});
+
+for (const [verb, command] of [
+  ["press", 'key="Enter"'],
+  ["evaluate", 'expression="submit()"'],
+  ["eval", 'script="return submit()"'],
+  ["emit", 'channel="ws"\npayload="submit"'],
+  ["webmcp_call", 'tool="orders.create"'],
+] as const) {
+  for (const alreadyCommitted of [false, true]) {
+    test(`F4 a lost ${verb} ${alreadyCommitted ? "stays inconclusive when the postcondition already held" : "passes on a postcondition that became true"}`, async () => {
+      const { driver, opts } = fixture(
+        `[[steps]]\nid="send"\ndo="${verb}"\neffect="at_most_once"\n${command}\n${confirmation}`,
+      );
+      const events: string[] = [];
+      let committed: boolean = alreadyCommitted;
+      driver.onElementState(() => {
+        events.push(committed ? "committed" : "pending");
+        return {
+          exists: committed,
+          visible: committed,
+          count: committed ? 1 : 0,
+          text: "",
+          value: null,
+          boundingBox: null,
+        };
+      });
+      const loseAcknowledgement = () => {
+        events.push("dispatch");
+        committed = true;
+        throw new Error("acknowledgement lost after write");
+      };
+      driver.press = async () => loseAcknowledgement();
+      driver.onEvaluate(loseAcknowledgement);
+      driver.onEval(loseAcknowledgement);
+      driver.onEmit(loseAcknowledgement);
+      // The real driver reports a lost WebMCP reply as a result instead of throwing.
+      driver.onWebmcp(({ allowMutation }) => {
+        expect(allowMutation).toBe(true);
+        events.push("dispatch");
+        committed = true;
+        return { ok: false, phase: "invoke", dispatchState: "uncertain", retrySafe: false };
+      });
+      const result = await runFlow(opts);
+      expect(events).toEqual([alreadyCommitted ? "committed" : "pending", "dispatch", "committed"]);
+      expect(result.summary.verdict).toBe(alreadyCommitted ? "inconclusive" : "passed");
+      expect(result.summary.steps[0]).toMatchObject({
+        dispatchState: "uncertain",
+        retrySafe: false,
+      });
+    });
+  }
 }
 
 for (const reading of ["child-false", "child-true", "conflict"] as const) {
@@ -347,6 +421,7 @@ for (const [verb, command, effect] of [
   ["evaluate", 'expression="submit()"', "idempotent"],
   ["eval", 'frame="#frame"\nscript="return submit()"', "idempotent"],
   ["emit", 'channel="ws"\npayload="submit"', "at_most_once"],
+  ["webmcp_call", 'tool="orders.create"', "at_most_once"],
 ] as const) {
   test(`F6 ${verb} records a lost acknowledgement without replaying the write`, async () => {
     const { driver, opts } = fixture(
@@ -360,10 +435,17 @@ for (const [verb, command, effect] of [
     driver.onEvaluate(loseAcknowledgement);
     driver.onEval(loseAcknowledgement);
     driver.onEmit(loseAcknowledgement);
+    driver.onWebmcp(loseAcknowledgement);
     const result = await runFlow(opts);
     expect(sends).toBe(1);
     expect(result.summary.steps).toEqual([
-      expect.objectContaining({ stepId: "send", ok: false, dispatchState: "uncertain" }),
+      expect.objectContaining({
+        stepId: "send",
+        ok: false,
+        dispatchState: "uncertain",
+        retrySafe: false,
+        error: expect.stringContaining("acknowledgement lost after write"),
+      }),
     ]);
     expect(result.summary.verdict).toBe(effect === "at_most_once" ? "inconclusive" : "failed");
   });

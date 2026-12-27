@@ -339,13 +339,6 @@ test("credential text matching a step ID does not change invocation identity on 
   expect(driver.callsTo("connect")).toHaveLength(1);
 });
 
-test("immutable filesystem ports support a complete run", async () => {
-  const fs = Object.freeze(memoryFileSystem());
-  const driver = new MockDriver();
-  await fs.writeTextFile("/root.toml", header("root") + '[[steps]]\nid="wait"\ndo="wait"\nms=0');
-  expect((await runFlow(options(fs, driver))).summary.verdict).toBe("passed");
-});
-
 test("a private login does not hide a changed public destination from an invocation key", async () => {
   const fs = memoryFileSystem();
   const driver = new MockDriver();

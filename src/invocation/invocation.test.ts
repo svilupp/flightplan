@@ -212,7 +212,7 @@ test("native --json rejects literal secret inputs without echoing values", async
     expect.objectContaining({ code: "INPUT_SECRET_REFERENCE" }),
   );
   expect(stdout + stderr).not.toContain("canary-sensitive-literal");
-});
+}, 30_000);
 
 test("yield host actions cannot start when pending journal persistence fails", async () => {
   const { runWithInvocation } = await import("./run.ts");

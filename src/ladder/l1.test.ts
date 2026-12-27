@@ -90,52 +90,26 @@ describe("L1 — single snapshot discipline", () => {
   });
 });
 
-describe("L1 — §4 mapping: each winning selectorUsed → correct Strategy", () => {
-  async function resolveWithWinner(selectorUsed: string) {
-    const d = new MockDriver();
-    d.setSnapshot(
-      makeSnapshot({
-        interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "button", name: "Create order" }),
-        ],
-      }),
-    );
-    d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Create order" })]);
-    d.setBatchResult(makeSuccessBatch(selectorUsed));
-    return resolveL1(clickStep({ target: ["[data-testid='create-order']"] }), ctxFor(d));
-  }
-
-  test("testid winner → strategy 'testid', durable = the testid selector", async () => {
-    const r = await resolveWithWinner("[data-testid='create-order']");
-    expect(r.ok).toBe(true);
-    expect(r.tier).toBe("L1");
-    expect(r.strategy).toBe("testid");
-    expect(r.durableSelector).toBe("[data-testid='create-order']");
-    expect(r.escalate).toBe(false);
-  });
-
-  test("role/name winner → strategy 'role_name'", async () => {
-    const r = await resolveWithWinner("role:button:Create order");
-    expect(r.strategy).toBe("role_name");
-    expect(r.durableSelector).toBe("role:button:Create order");
-  });
-
-  test("label winner → strategy 'label'", async () => {
-    const r = await resolveWithWinner("[aria-label='Create order']");
-    expect(r.strategy).toBe("label");
-    expect(r.durableSelector).toBe("[aria-label='Create order']");
-  });
-
-  test("scoped_text winner → strategy 'scoped_text'", async () => {
-    const r = await resolveWithWinner("text:Create order");
-    expect(r.strategy).toBe("scoped_text");
-    expect(r.durableSelector).toBe("text:Create order");
-  });
-
-  test("structural_fingerprint winner → strategy 'structural_fingerprint'", async () => {
-    const r = await resolveWithWinner("fingerprint:role=button;name=Create order");
-    expect(r.strategy).toBe("structural_fingerprint");
-  });
+test("L1 learns the winning authored selector as the durable strategy", async () => {
+  const d = new MockDriver();
+  d.setSnapshot(
+    makeSnapshot({
+      interactiveElements: [
+        makeInteractiveElement({ ref: "e1", role: "button", name: "Create order" }),
+      ],
+    }),
+  );
+  d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Create order" })]);
+  // Neither authored selector is visible in the snapshot; the browser reports the second one won.
+  d.setBatchResult(makeSuccessBatch("[data-testid='create-order']"));
+  const target = ["[aria-label='New order']", "[data-testid='create-order']"];
+  const r = await resolveL1(clickStep({ target }), ctxFor(d));
+  expect(r.ok).toBe(true);
+  expect(d.callsTo("batch")[0]?.args[0]).toEqual([expect.objectContaining({ selector: target })]);
+  expect(r.tier).toBe("L1");
+  expect(r.strategy).toBe("testid");
+  expect(r.durableSelector).toBe("[data-testid='create-order']");
+  expect(r.escalate).toBe(false);
 });
 
 describe("L1 — durableSelector is NEVER ref:eN", () => {
@@ -224,27 +198,6 @@ describe("L1 — role verification for scoped_text (risk #8)", () => {
     // And no candidate should be the code element.
     expect(r.candidates?.some((c) => c.role === "code")).toBe(false);
   });
-
-  test("scoped_text IS available for an interactive element with a matching name", async () => {
-    const d = new MockDriver();
-    d.setSnapshot(
-      makeSnapshot({
-        interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "button", name: "Create order" }),
-        ],
-      }),
-    );
-    d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Create order" })]);
-    d.setBatchResult(makeSuccessBatch("ref:e1"));
-    const r = await resolveL1(clickStep({ target: "Create order" }), ctxFor(d));
-    const sent =
-      (d.callsTo("batch")[0]!.args[0] as Array<{ selector: string[] }>)[0]?.selector ?? [];
-    expect(sent).toEqual(["ref:e1"]);
-    expect(r.confirmedStrategies).toContainEqual({
-      selector: "text:=Create order",
-      kind: "scoped_text",
-    });
-  });
 });
 
 describe("L1 — escalation + L2 handoff", () => {
@@ -281,29 +234,6 @@ describe("L1 — escalation + L2 handoff", () => {
     // top matches are ranked, best-first, and include the matching button.
     expect(r.handoff?.topMatches.length).toBeGreaterThan(0);
     expect(r.handoff?.topMatches[0]?.name).toBe("Create order");
-  });
-
-  test("ambiguous match (two close candidates) → escalate even when the action 'succeeded'", async () => {
-    const d = new MockDriver();
-    d.setSnapshot(
-      makeSnapshot({
-        interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "button", name: "Continue" }),
-          makeInteractiveElement({ ref: "e2", role: "button", name: "Continue" }),
-        ],
-      }),
-    );
-    d.setResolveAll([
-      makeRankedCandidate({ ref: "e1", role: "button", name: "Continue" }),
-      makeRankedCandidate({ ref: "e2", role: "button", name: "Continue" }),
-    ]);
-    d.setBatchResult(makeSuccessBatch("role:button:Continue"));
-
-    const r = await resolveL1(clickStep({ target: "Continue" }), ctxFor(d));
-    expect(r.escalate).toBe(true);
-    expect(r.ok).toBe(false);
-    expect(r.handoff?.topMatches.length).toBeGreaterThanOrEqual(2);
-    expect(d.callsTo("batch")).toHaveLength(0);
   });
 
   test("no interactive match at all → escalate with a ranked (possibly empty) handoff", async () => {
@@ -363,7 +293,7 @@ describe("L1 — ambiguity veto is gated on the WINNING element", () => {
     expect(d.callsTo("batch")).toHaveLength(1);
   });
 
-  test("(b) winner IS the fuzzy top inside the close cluster → veto still fires (escalate)", async () => {
+  test("(b) two equal names → ambiguous, no input, and both candidates are handed off", async () => {
     const d = new MockDriver();
     d.setSnapshot(
       makeSnapshot({
@@ -374,38 +304,30 @@ describe("L1 — ambiguity veto is gated on the WINNING element", () => {
       }),
     );
     d.setResolveAll([
-      makeRankedCandidate({ ref: "e1", role: "button", name: "Continue", score: 0.9 }),
-      makeRankedCandidate({ ref: "e2", role: "button", name: "Continue", score: 0.88 }),
+      makeRankedCandidate({
+        ref: "e1",
+        role: "button",
+        name: "Continue",
+        score: 0.9,
+        selector: "#first",
+      }),
+      makeRankedCandidate({
+        ref: "e2",
+        role: "button",
+        name: "Continue",
+        score: 0.88,
+        selector: "#second",
+      }),
     ]);
-    // A DERIVED rung of the fuzzy top (e1) won — the winner IS a close-cluster contender.
+    // Input would succeed if it were sent, so a missing refusal is visible.
     d.setBatchResult(makeSuccessBatch("role:button:Continue"));
 
     const r = await resolveL1(clickStep({ target: "Continue" }), ctxFor(d));
     expect(r.ok).toBe(false);
     expect(r.escalate).toBe(true);
     expect(r.error).toContain("ambiguous");
-  });
-
-  test("(b') winner is the fuzzy top via a bare ref inside the close cluster → veto still fires", async () => {
-    const d = new MockDriver();
-    d.setSnapshot(
-      makeSnapshot({
-        interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "button", name: "Continue" }),
-          makeInteractiveElement({ ref: "e2", role: "button", name: "Continue" }),
-        ],
-      }),
-    );
-    d.setResolveAll([
-      makeRankedCandidate({ ref: "e1", role: "button", name: "Continue", score: 0.9 }),
-      makeRankedCandidate({ ref: "e2", role: "button", name: "Continue", score: 0.88 }),
-    ]);
-    // bp resolved ref-first: the winning ref (e1) is the top-cluster fuzzy target.
-    d.setBatchResult(makeSuccessBatch("ref:e1"));
-
-    const r = await resolveL1(clickStep({ target: "Continue" }), ctxFor(d));
-    expect(r.ok).toBe(false);
-    expect(r.escalate).toBe(true);
+    expect(r.handoff?.topMatches.map((match) => match.selector)).toEqual(["#first", "#second"]);
+    expect(d.callsTo("batch")).toHaveLength(0);
   });
 
   test("(c) an authored testid resolves two equal names", async () => {
@@ -462,60 +384,28 @@ describe("L1 — fill carries its value into the batch step", () => {
   });
 });
 
-describe("L1 — fill verify forwarded natively to the batch step", () => {
-  function fillDriver(): MockDriver {
-    const d = new MockDriver();
-    d.setSnapshot(
-      makeSnapshot({
-        interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "textbox", name: "Phone" }),
-        ],
-      }),
-    );
-    d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "textbox", name: "Phone" })]);
-    d.setBatchResult(makeSuccessBatch("role:textbox:Phone", "fill"));
-    return d;
-  }
-
-  test('default (undefined verify) forwards browser-pilot\'s native "normalized" mode', async () => {
-    const d = fillDriver();
-    const step: Step = { id: "s1", do: "fill", target: "Phone", value: "+447881122333" };
-    const r = await resolveL1(step, ctxFor(d));
-    expect(r.ok).toBe(true);
-    const sent = d.callsTo("batch")[0]?.args[0] as Array<{ verify?: unknown }>;
-    expect(sent[0]?.verify).toBe("normalized");
-  });
-
-  test("verify:'exact' forwards \"exact\" to the batch step", async () => {
-    const d = fillDriver();
-    const step: Step = {
-      id: "s1",
-      do: "fill",
-      target: "Phone",
-      value: "+447881122333",
-      verify: "exact",
-    };
-    const r = await resolveL1(step, ctxFor(d));
-    expect(r.ok).toBe(true);
-    const sent = d.callsTo("batch")[0]?.args[0] as Array<{ verify?: unknown }>;
-    expect(sent[0]?.verify).toBe("exact");
-  });
-
-  test("verify:'off' forwards false to the batch step", async () => {
-    const d = fillDriver();
-    const step: Step = {
-      id: "s1",
-      do: "fill",
-      target: "Phone",
-      value: "+447881122333",
-      verify: "off",
-      secret: true,
-    };
-    const r = await resolveL1(step, ctxFor(d));
-    expect(r.ok).toBe(true);
-    const sent = d.callsTo("batch")[0]?.args[0] as Array<{ verify?: unknown }>;
-    expect(sent[0]?.verify).toBe(false);
-  });
+test.each([
+  [undefined, "normalized"],
+  ["exact", "exact"],
+  ["off", false],
+] as const)("L1 fill verify %p reaches the batch step as %p", async (verify, expected) => {
+  const d = new MockDriver();
+  d.setSnapshot(
+    makeSnapshot({
+      interactiveElements: [makeInteractiveElement({ ref: "e1", role: "textbox", name: "Phone" })],
+    }),
+  );
+  d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "textbox", name: "Phone" })]);
+  d.setBatchResult(makeSuccessBatch("role:textbox:Phone", "fill"));
+  const step: Step = {
+    id: "s1",
+    do: "fill",
+    target: "Phone",
+    value: "+447881122333",
+    ...(verify ? { verify } : {}),
+  };
+  expect((await resolveL1(step, ctxFor(d))).ok).toBe(true);
+  expect(d.callsTo("batch")[0]?.args[0]).toEqual([expect.objectContaining({ verify: expected })]);
 });
 
 describe("L1 — iframe mis-resolution guard", () => {

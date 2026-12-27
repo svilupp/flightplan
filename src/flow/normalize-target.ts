@@ -108,17 +108,31 @@ export function looksLikeUnprefixedSelector(value: string): boolean {
   if (v.startsWith("//") || v.startsWith("(/")) return true;
   // explicit engine prefixes some tools use (not part of flightplan's whitelist)
   if (/^(css=|xpath=)/.test(v)) return true;
-  // id / class selectors at the start
-  if (/^[#.][A-Za-z_]/.test(v)) return true;
-  // attribute selector [data-testid='x'] / [name="y"] mid-string or at the start
-  if (/\[[A-Za-z][\w-]*([~|^$*]?=|\])/.test(v)) return true;
-  // CSS child combinator: a `>` between selector-ish tokens (NL prose never uses ` > ` this way).
-  if (/[\w#.\]]\s*>\s*[\w#.[]/.test(v)) return true;
-  return false;
+  // attribute selector with a value ([data-testid='x']), or a scoped `>> role:` chain
+  if (/\[\s*[A-Za-z][\w-]*\s*[~|^$*]?=|>>\s*(?:role|text|css|xpath|nth)[:=]/.test(v)) return true;
+  // A leading `#`/`.`, a `[name]` or a `>` also occurs in prose (".NET downloads",
+  // "Products > Shoes", "Save [beta]"), so it counts only when every part is valid CSS.
+  if (!/^[#.][A-Za-z_]|\[\s*[A-Za-z][\w-]*\s*\]|[^>\s]\s*>\s*[^>\s]/.test(v)) return false;
+  return v
+    .replace(/\(.*\)/, "")
+    .replace(/\[\s*([\w-]+)\s*\]/g, "[$1]")
+    .split(/[\s>+~,]+/)
+    .every(isCssCompound);
 }
 
-// These checks apply only to assertions. Bare action targets can still be natural language.
-const ASSERTION_TAG_NAMES = new Set(
+/** One CSS compound (`li.item`, `#id`, `my-panel`). A bare word counts only as a lowercase tag. */
+function isCssCompound(part: string): boolean {
+  if (part === ".NET") return false; // the product name, not a class
+  const m = /^([A-Za-z*][\w-]*)?((?:[#.](?:[\w\u0080-\uffff-]|\\.)+|::?[\w-]+|\[[\w-]+\])*)$/.exec(
+    part,
+  );
+  if (!m || part === "") return false;
+  const tag = m[1];
+  return tag === undefined || TAG_NAMES.has(tag) || /^[a-z]\w*-/.test(tag);
+}
+
+/** Known tags, correctly cased. A capitalised word such as "Table" is treated as a name. */
+const TAG_NAMES = new Set(
   (
     "html head body base link meta style title address article aside footer header h1 h2 h3 h4 h5 h6 " +
     "hgroup main nav section search blockquote center dd div dl dt figcaption figure hr li menu ol p pre ul " +
@@ -147,5 +161,5 @@ export function looksLikeUnprefixedAssertionSelector(value: string): boolean {
   // A tag followed by prose is not enough evidence. Only an entire chain of known,
   // correctly cased tags qualifies. Names identical to tags still need css: or text:;
   // this intentionally conservative heuristic is not a CSS parser.
-  return v.length > 0 && v.split(/\s+/).every((part) => ASSERTION_TAG_NAMES.has(part));
+  return v.length > 0 && v.split(/\s+/).every((part) => TAG_NAMES.has(part));
 }

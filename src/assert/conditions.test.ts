@@ -8,7 +8,7 @@
 import { describe, expect, test } from "bun:test";
 import { MockDriver } from "../driver/mock-driver.ts";
 import { makeInteractiveElement, makeSnapshot } from "../driver/mock-fixtures.ts";
-import type { ElementState, PageSnapshot } from "../driver/types.ts";
+import type { ElementState, PageSnapshot, PageStateObservation } from "../driver/types.ts";
 import type { Assertion } from "../flow/types.ts";
 import { FakeClock } from "./clock.ts";
 import {
@@ -62,6 +62,33 @@ const SNAP_WITH_BUTTON: PageSnapshot = makeSnapshot({
 });
 
 describe("visible", () => {
+  test("a name such as .NET downloads is not read as CSS", async () => {
+    const d = new MockDriver().setSnapshot(
+      makeSnapshot({
+        interactiveElements: [
+          makeInteractiveElement({ ref: "e1", role: "link", name: ".NET downloads" }),
+        ],
+      }),
+    );
+    const { opts: o } = opts(d, 0);
+    expect((await visible(".NET downloads", o)).pass).toBe(true);
+    // A class that starts the same way is still CSS, so accessible text cannot satisfy it.
+    d.setSnapshot(
+      makeSnapshot({
+        interactiveElements: [
+          makeInteractiveElement({ ref: "e1", role: "link", name: ".NET-core guide" }),
+        ],
+      }),
+    );
+    expect((await visible(".NET-core", o)).pass).toBe(false);
+    // Absence needs an explicit prefix, so a bare name can never pass by accident.
+    await expect(hidden(".NET downloads", o)).rejects.toThrow("explicit selector");
+    for (const unclear of [".NET > .paid", ".NET .paid", ".NET-based courses"]) {
+      await expect(visible(unclear, o)).rejects.toThrow("looks like CSS");
+      await expect(hidden(unclear, o)).rejects.toThrow("looks like CSS");
+    }
+  });
+
   test("passes when a matching interactive element is present", async () => {
     const d = new MockDriver().setSnapshot(SNAP_WITH_BUTTON);
     const { opts: o } = opts(d);
@@ -168,49 +195,85 @@ describe("url (glob or substring)", () => {
 });
 
 describe("effect-aware state and transitions", () => {
-  test("text regex, element state, page state, and captured transitions are deterministic", async () => {
-    const d = new MockDriver()
-      .setSnapshot(
-        makeSnapshot({
-          url: "http://localhost:3000/after",
-          text: "Order #42 committed",
-          interactiveElements: [
-            makeInteractiveElement({
-              ref: "e1",
-              role: "checkbox",
-              name: "Gift card",
-              checked: true,
-              disabled: false,
-            }),
-          ],
-        }),
-      )
-      .setElementState(
-        es({
-          exists: true,
-          visible: true,
-          count: 1,
-          value: "11",
-          checked: true,
-          disabled: false,
-          selected: true,
-        }),
-      )
-      .setPageState({ popupCount: 1, menuOpen: true });
-    const { opts: o } = opts(d);
-
+  test("text regex anchors to the whole page text", async () => {
+    const d = new MockDriver().setSnapshot(makeSnapshot({ text: "Order #42 committed" }));
+    const { opts: o } = opts(d, 0);
     expect((await text(undefined, "^Order #[0-9]+ committed$", o, "regex")).pass).toBe(true);
-    expect((await state("#gift-card", "checked", o)).pass).toBe(true);
-    expect((await pageState("new_page", o)).pass).toBe(true);
-    expect(
-      (
-        await transition("url_changed", undefined, {
-          ...o,
-          beforeState: { url: "http://localhost:3000/before" },
-        })
-      ).pass,
-    ).toBe(true);
+    expect((await text(undefined, "^#[0-9]+ committed$", o, "regex")).pass).toBe(false);
   });
+
+  const shown = { exists: true, visible: true, count: 1 };
+  for (const [expected, holds, fails] of [
+    ["visible", shown, { ...shown, visible: false }],
+    ["hidden", { ...shown, visible: false }, shown],
+    ["enabled", { ...shown, disabled: false }, { ...shown, disabled: true }],
+    ["disabled", { ...shown, disabled: true }, { ...shown, disabled: false }],
+    ["checked", { ...shown, checked: true }, { ...shown, checked: false }],
+    ["unchecked", { ...shown, checked: false }, { ...shown, checked: true }],
+    ["selected", { ...shown, selected: true }, { ...shown, selected: false }],
+  ] as const) {
+    test(`state ${expected} follows the live element`, async () => {
+      const check = async (current: Partial<ElementState>) =>
+        (
+          await state(
+            "#field",
+            expected,
+            opts(new MockDriver().setElementState(es(current)), 0).opts,
+          )
+        ).pass;
+      expect(await check(holds)).toBe(true);
+      expect(await check(fails)).toBe(false);
+      // Unreported attributes prove nothing, except that an element not known to be disabled is enabled.
+      expect(await check(shown)).toBe(["visible", "enabled"].includes(expected));
+      // An absent element proves only that it is hidden.
+      expect(await check({})).toBe(expected === "hidden");
+    });
+  }
+
+  test("a state with an expected value needs both to match", async () => {
+    const d = new MockDriver().setElementState(es({ ...shown, value: "11" }));
+    const { opts: o } = opts(d, 0);
+    expect((await state("#field", "enabled", o, "11")).pass).toBe(true);
+    expect((await state("#field", "enabled", o, "12")).pass).toBe(false);
+    expect((await state("#field", "disabled", o, "11")).pass).toBe(false);
+  });
+
+  for (const [expected, holds, fails] of [
+    ["dialog", { dialogOpen: true }, { dialogOpen: false }],
+    ["menu", { menuOpen: true }, { menuOpen: false }],
+    ["new_page", { popupCount: 1 }, { popupCount: 0 }],
+  ] as const) {
+    test(`page state ${expected} holds only when observed`, async () => {
+      const check = (observed: PageStateObservation) =>
+        pageState(expected, opts(new MockDriver().setPageState(observed), 0).opts);
+      expect(await check(holds)).toMatchObject({ pass: true });
+      expect((await check(fails)).pass).toBe(false);
+      expect(await check({})).toMatchObject({ pass: false, outcome: "unknown" });
+    });
+  }
+
+  for (const [kind, target, same, changed] of [
+    ["url_changed", undefined, { url: "http://x/after" }, { url: "http://x/before" }],
+    ["text_changed", undefined, { text: "Total 2" }, { text: "Total 1" }],
+    ["value_changed", "#qty", { values: { "#qty": "2" } }, { values: { "#qty": "1" } }],
+    [
+      "state_changed",
+      "#qty",
+      { states: { "#qty": "true:2:undefined:false:undefined" } },
+      { states: { "#qty": "true:2:undefined:true:undefined" } },
+    ],
+  ] as const) {
+    test(`transition ${kind} needs a known earlier value that differs`, async () => {
+      const d = new MockDriver()
+        .setSnapshot(makeSnapshot({ url: "http://x/after", text: "Total 2" }))
+        .setElementState(es({ ...shown, value: "2", disabled: false }));
+      const check = (beforeState?: ConditionOpts["beforeState"]) =>
+        transition(kind, target, { ...opts(d, 0).opts, ...(beforeState ? { beforeState } : {}) });
+      expect(await check(changed)).toMatchObject({ pass: true });
+      expect((await check(same)).pass).toBe(false);
+      expect(await check()).toMatchObject({ pass: false, outcome: "unknown" });
+    });
+  }
 });
 
 // helper to avoid shadowing `url` import name in the passing test
@@ -343,14 +406,6 @@ describe("synthetic/CSS targets resolve via driver.elementState", () => {
     expect(d.callsTo("snapshot").length).toBe(0);
   });
 
-  test("onElementState provider keys on the queried selector", async () => {
-    const d = new MockDriver().onElementState((sel) =>
-      sel === "[data-testid='toolbar']" ? es({ exists: true, visible: true, count: 1 }) : es(),
-    );
-    const { opts: o } = opts(d);
-    expect((await visible("[data-testid='toolbar']", o)).pass).toBe(true);
-  });
-
   test("hidden passes when the synthetic selector is not visible", async () => {
     const d = new MockDriver().setElementState(es({ exists: true, visible: false, count: 1 }));
     const { opts: o } = opts(d);
@@ -422,14 +477,6 @@ describe("synthetic/CSS targets resolve via driver.elementState", () => {
     expect(d.callsTo("elementState")[0]?.args[0]).toBe("tr");
   });
 
-  test("count with a css:-prefixed selector fails (times out) on a mismatch", async () => {
-    const d = new MockDriver().setElementState(es({ exists: true, visible: true, count: 5 }));
-    const { opts: o } = opts(d, 100);
-    const r = await count("css:tr", 3, o);
-    expect(r.pass).toBe(false);
-    expect(r.message).toContain("count is 5, expected 3");
-  });
-
   test("visible with a css:-prefixed compound selector routes to elementState (prefix stripped)", async () => {
     const d = new MockDriver().setElementState(es({ exists: true, visible: true, count: 1 }));
     const { opts: o } = opts(d);
@@ -442,14 +489,21 @@ describe("synthetic/CSS targets resolve via driver.elementState", () => {
   });
 
   test("feature-detect: a driver without elementState falls back to the snapshot path", async () => {
-    // Strip elementState off a MockDriver so the code takes the (unchanged) snapshot fallback for
-    // a synthetic target — no matching interactive element → visible fails, exactly as pre-change.
-    const d = new MockDriver().setSnapshot(SNAP_WITH_BUTTON);
+    const d = new MockDriver().setSnapshot(
+      makeSnapshot({
+        interactiveElements: [
+          makeInteractiveElement({
+            ref: "e1",
+            role: "button",
+            name: "",
+            selector: "[data-testid='go']",
+          }),
+        ],
+      }),
+    );
     (d as { elementState?: unknown }).elementState = undefined;
-    const { opts: o } = opts(d, 80);
-    const r = await visible("[data-testid='missing']", o);
-    expect(r.pass).toBe(false);
-    expect(d.callsTo("elementState").length).toBe(0);
+    expect((await visible("[data-testid='go']", opts(d).opts)).pass).toBe(true);
+    expect((await visible("[data-testid='missing']", opts(d, 80).opts)).pass).toBe(false);
   });
 });
 

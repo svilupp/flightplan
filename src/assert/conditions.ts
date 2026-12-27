@@ -256,10 +256,13 @@ function parseTarget(target: string): ParsedTarget {
       );
     return { kind: "synthetic", raw };
   }
-  if (target.startsWith("[") || target.startsWith(".") || target.startsWith("#")) {
+  const dotNetName = /^\.NET(?:$|\s+[\w(])/.test(target);
+  // Neither clearly a name (".NET downloads") nor clearly a class (".NET-core").
+  const unclearDotNet = !dotNetName && /^\.NET.*\s/.test(target);
+  if (/^[[.#]/.test(target) && !dotNetName && !unclearDotNet) {
     return { kind: "synthetic", raw: target };
   }
-  if (looksLikeUnprefixedAssertionSelector(target)) {
+  if (unclearDotNet || looksLikeUnprefixedAssertionSelector(target)) {
     throw new InvalidSelectorError(
       `Selector ${JSON.stringify(target)} looks like CSS; prefix it with css: for CSS or text: for an accessible name.`,
     );

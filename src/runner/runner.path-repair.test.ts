@@ -269,6 +269,9 @@ describe("runFlow path-repair — divergence → cheap repair → continue", () 
     const plannerCalls = aiCalls.filter((c) => c.role === "planner");
     expect(plannerCalls).toHaveLength(1);
     expect(String(plannerCalls[0]!.purpose)).toContain("replan:next");
+    // The throwaway repair step earns no recipe; the genuine steps do.
+    const lock = await loadLockFile(lockPath);
+    expect(lock.targets.map((t) => t.step).sort()).toEqual(["act", "next"]);
   });
 });
 
@@ -286,44 +289,6 @@ describe("Fix 3 — synthetic repair-step ids are recognised + never persisted",
     expect(isSyntheticRepairStepId("mod:submit")).toBe(false);
     expect(isSyntheticRepairStepId("run1:child")).toBe(false);
     expect(isSyntheticRepairStepId("repair_widget")).toBe(false);
-  });
-
-  test("a spliced repair step RESOLVES + ACTS but its resolution is NOT written to the lock", async () => {
-    const { flowPath, outDir } = await writeFlow(TWO_STEP_FLOW);
-    const lockPath = flowPath.replace(/\.toml$/i, ".lock.toml");
-    await writeDivergingLock(lockPath);
-
-    const d = repairDriver();
-    // Planner proposes ONE click("Continue") repair step; the cheap arm is confident.
-    const { fn } = makeFakeGenerate([
-      {
-        output: {
-          decision: "repair",
-          confidence: 0.9,
-          steps: [{ do: "click", target: "Continue" }],
-        },
-      },
-    ]);
-
-    const result = await runFlow(
-      optsFor(flowPath, outDir, d, planConfig(), { aiRuntimeFactory: aiFactory(fn) }),
-    );
-
-    // The repair step executed + resolved (proving it is a genuine, acted-on step, not a no-op)…
-    expect(result.summary.repaired_steps).toEqual(["next:repair:1.0"]);
-    const repairStep = result.summary.steps.find((s) => s.stepId === "next:repair:1.0")!;
-    expect(repairStep.ok).toBe(true);
-
-    // …yet the flushed lock carries NO target keyed to the synthetic `:repair:` id (Fix 3). Only
-    // genuine flow steps (`act`/`next`) may earn a recipe; the junk repair recipe must never land.
-    const lock = await loadLockFile(
-      lockPath,
-      { source: "repair.two", source_hash: computeSourceHash(TWO_STEP_FLOW), description: "" },
-      () => 0,
-    );
-    const repairTargets = lock.targets.filter((t) => isSyntheticRepairStepId(t.step));
-    expect(repairTargets).toEqual([]);
-    expect(lock.targets.some((t) => t.step.includes(":repair:"))).toBe(false);
   });
 });
 
@@ -421,7 +386,7 @@ describe("runFlow path-repair — repeated-replan give-up bound", () => {
 // ---------------------------------------------------------------------------
 
 describe("runFlow path-repair — max_replans hard stop", () => {
-  test("max_replans:0 → inconclusive before any planner call; the diverged step's error names max_replans", async () => {
+  test("max_replans:0 → inconclusive before any planner call; the finished step is reported once", async () => {
     const { flowPath, outDir } = await writeFlow(TWO_STEP_FLOW);
     const lockPath = flowPath.replace(/\.toml$/i, ".lock.toml");
     await writeDivergingLock(lockPath);
@@ -448,9 +413,10 @@ describe("runFlow path-repair — max_replans hard stop", () => {
     expect(result.exitCode).toBe(3);
     // The run fail-fasts on the max_replans ceiling — no planner generate call was ever made.
     expect(calls).toHaveLength(0);
-    // The step that was mid-flight when the budget tripped records the max_replans error.
-    const budgetStep = result.summary.steps.find((s) => String(s.error).includes("max_replans"));
-    expect(budgetStep).toBeDefined();
+    expect(result.summary.inconclusive_reason).toContain("max_replans");
+    // The first step had already succeeded when the limit tripped.
+    expect(result.summary.steps).toHaveLength(1);
+    expect(result.summary.steps[0]).toMatchObject({ ok: true });
   });
 });
 
@@ -603,8 +569,6 @@ describe("runFlow path-repair — no AI runtime is fully inert (byte-identical)"
     await writeDivergingLock(lockPath);
 
     const d = repairDriver();
-    // Count signature captures with a runtime vs without — the no-runtime run must NOT make the
-    // EXTRA divergence-detection signature capture. (Baseline captured below.)
     const result = await runFlow(
       // NO aiRuntimeFactory + hermetic env → no runtime is built → the planner is inert.
       optsFor(flowPath, outDir, d, planConfig()),
@@ -614,6 +578,11 @@ describe("runFlow path-repair — no AI runtime is fully inert (byte-identical)"
     expect(result.summary.replan_count).toBe(0);
     expect(result.summary.repaired_steps).toEqual([]);
     expect(result.summary.steps.map((s) => s.stepId)).toEqual(["act", "next"]);
+    // One structure capture per step, for its lock recipe. A divergence probe would add another.
+    const structureCaptures = d
+      .callsTo("captureStateSignature")
+      .filter((c) => (c.args[0] as { mode?: string } | undefined)?.mode === "structure");
+    expect(structureCaptures).toHaveLength(2);
     // No planner (or any AI) calls were logged at all.
     const aiCalls = await readAiCalls(result.runDir);
     expect(aiCalls).toHaveLength(0);
@@ -622,38 +591,5 @@ describe("runFlow path-repair — no AI runtime is fully inert (byte-identical)"
     // SAME deterministic outcome the planner run produces, minus the divergence probe + repair).
     expect(result.summary.verdict).toBe("passed");
     expect(result.summary.steps.map((s) => s.tier)).toEqual(["L1", "L0"]);
-  });
-
-  test("the no-runtime run makes FEWER signature captures than the planner run (no divergence probe)", async () => {
-    const { flowPath, outDir } = await writeFlow(TWO_STEP_FLOW);
-    const lockPath = flowPath.replace(/\.toml$/i, ".lock.toml");
-    await writeDivergingLock(lockPath);
-
-    // --- With a runtime: the divergence detector takes an EXTRA structure-signature capture. ---
-    const withAi = repairDriver();
-    const { fn } = makeFakeGenerate([
-      {
-        output: {
-          decision: "repair",
-          confidence: 0.9,
-          steps: [{ do: "click", target: "Continue" }],
-        },
-      },
-    ]);
-    await runFlow(
-      optsFor(flowPath, outDir, withAi, planConfig(), { aiRuntimeFactory: aiFactory(fn) }),
-    );
-    const withAiStructCaptures = withAi
-      .callsTo("captureStateSignature")
-      .filter((c) => (c.args[0] as { mode?: string } | undefined)?.mode === "structure").length;
-
-    // --- Without a runtime: NO divergence probe → strictly fewer structure captures. ---
-    const noAi = repairDriver();
-    await runFlow(optsFor(flowPath, outDir, noAi, planConfig(), { runId: "repair-testrun-0002" }));
-    const noAiStructCaptures = noAi
-      .callsTo("captureStateSignature")
-      .filter((c) => (c.args[0] as { mode?: string } | undefined)?.mode === "structure").length;
-
-    expect(noAiStructCaptures).toBeLessThan(withAiStructCaptures);
   });
 });

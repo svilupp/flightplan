@@ -151,13 +151,6 @@ for (const [label, override] of [
     );
   });
 }
-test("uncooperative host timeout revokes its lease and never reacquires Flightplan", async () => {
-  const { host, calls } = fixture({ timeoutMs: 5, perform: () => new Promise(() => {}) });
-  await expect(
-    runYield(host, { task: "bounded", stepId: "yield", recipeBinding: "recipe", receipts: [] }),
-  ).rejects.toThrow("yield_failed");
-  expect(calls).toEqual(["release_fp", "acquire_host", "release_host"]);
-});
 test("concurrent resume only reacquires once", async () => {
   const { host, calls } = fixture();
   await host.store.create(record());
@@ -180,7 +173,7 @@ test("checkpoint terminal-store failure is bounded and cannot reopen the claim",
   await expect(resumeYield(host, "opaque", "trusted", "page2")).rejects.toThrow();
   expect(await store.claim("opaque", "trusted", Date.now())).toBeUndefined();
 });
-test("late host completion after cancellation never resumes Flightplan", async () => {
+test("a timed-out host loses its lease and its late completion never resumes Flightplan", async () => {
   let finish!: (value: { pageIdentity: string }) => void;
   const { host, calls } = fixture({
     timeoutMs: 5,
@@ -192,9 +185,11 @@ test("late host completion after cancellation never resumes Flightplan", async (
   await expect(
     runYield(host, { task: "bounded", stepId: "yield", recipeBinding: "recipe", receipts: [] }),
   ).rejects.toThrow("yield_failed");
+  const released = ["release_fp", "acquire_host", "release_host"];
+  expect(calls).toEqual(released);
   finish({ pageIdentity: "page2" });
   await new Promise((resolve) => setTimeout(resolve, 1));
-  expect(calls).not.toContain("acquire_fp");
+  expect(calls).toEqual(released);
 });
 
 test("synchronous abort during host operation cannot lose the abort notification", async () => {
@@ -206,7 +201,13 @@ test("synchronous abort during host operation cannot lose the abort notification
       return new Promise(() => {});
     },
   });
-  await expect(
-    runYield(host, { task: "bounded", stepId: "yield", recipeBinding: "recipe", receipts: [] }),
-  ).rejects.toThrow("yield_failed");
+  const run = runYield(host, {
+    task: "bounded",
+    stepId: "yield",
+    recipeBinding: "recipe",
+    receipts: [],
+  }).catch((error: Error) => error.message);
+  // The abort settles the run within this event-loop turn; the host timeout would need a second.
+  const nextTurn = new Promise((resolve) => setImmediate(resolve, "still waiting"));
+  expect(await Promise.race([run, nextTurn])).toBe("yield_failed");
 });

@@ -168,14 +168,40 @@ test("visual evidence enforces pixel safety, freshness, viewport and candidate i
   ).toThrow("jev_transform_unknown");
 });
 
-test("JEV predicates fail closed on denied screenshot and share step requests", async () => {
-  const s = setup(1);
-  await s.chooser.choose("save", packet, { step, action: "click" });
+test("a JEV judge with images denied never captures or sends a screenshot", async () => {
+  const s = setup();
+  let captures = 0;
   const denied = await s.rt.judge(
     { type: "ai_judge", backend: "jev", prompt: "ready", inputs: ["screenshot"] },
-    { driver: {} as never, timeoutMs: 500, stepId: step.id },
+    {
+      driver: {
+        captureJevEvidence: async () => {
+          captures++;
+          return evidence();
+        },
+        validateJevEvidence: async () => true,
+      } as never,
+      timeoutMs: 500,
+      stepId: step.id,
+    },
   );
-  expect(denied.pass).toBe(false);
+  expect(denied).toMatchObject({ pass: false, message: "jev_images_denied" });
+  expect(captures).toBe(0);
+  expect(s.calls()).toBe(0);
+});
+
+test("a JEV judge shares its step's request cap with the chooser", async () => {
+  const s = setup(1);
+  await s.chooser.choose("save", packet, { step, action: "click" });
+  const result = await s.rt.judge(
+    { type: "ai_judge", backend: "jev", prompt: "ready", inputs: ["text"] },
+    {
+      driver: { snapshot: async () => ({ accessibilityTree: [] }) } as never,
+      timeoutMs: 500,
+      stepId: step.id,
+    },
+  );
+  expect(result).toMatchObject({ pass: false, message: "jev_budget_exhausted" });
   expect(s.calls()).toBe(1);
 });
 

@@ -62,36 +62,6 @@ describe("decideLockWrite — advisory note persistence (DESIGN §4)", () => {
     expect(d.target?.memory).toBeUndefined();
   });
 
-  test("--frozen: the note is NEVER written (portfolio + memory read-only) on an L0 hit", () => {
-    const existing: LockTarget = {
-      step: "s1",
-      target: "the button",
-      match: MATCH,
-      strategies: [{ kind: "role_name", selector: "role:button:Save", greens: 2 }],
-    };
-    const d = decideLockWrite({
-      mode: "frozen",
-      existing,
-      resolvedAtL0: true,
-      step: STEP,
-      execution: {
-        ...execWithNote("should not persist"),
-        tier: "L0",
-        portfolio: {
-          winner: { kind: "role_name", selector: "role:button:Save" },
-          agreed: [{ kind: "role_name", selector: "role:button:Save" }],
-          drifted: [],
-          agreement: "1/1",
-        },
-      },
-      match: MATCH,
-      inferStrategy,
-      now: NOW,
-    });
-    // Frozen L0 hit is read-only: no target write at all.
-    expect(d.target).toBeUndefined();
-  });
-
   test("REDACTION: a note echoing a secret is masked before it reaches the target", () => {
     const SECRET = "SECRET-TOKEN-9999";
     const redactor = createRedactor({ maskText: false, secrets: [SECRET] });

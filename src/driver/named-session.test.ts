@@ -1,10 +1,6 @@
 import { expect, test } from "bun:test";
 import type { BorrowedBrowser, Page } from "browser-pilot/core";
-import {
-  type NamedSessionBorrow,
-  namedSessionDriverFactory,
-  nativeNamedSessionBorrower,
-} from "./named-session.ts";
+import { type NamedSessionBorrow, namedSessionDriverFactory } from "./named-session.ts";
 
 const config = { mode: "session", session_ref: "work", target_policy: "selected" } as const;
 function owner() {
@@ -100,16 +96,6 @@ test("failed handback remains unknown but always detaches", async () => {
   expect(adapter.handback().status).toBe("unknown");
   expect(o.counters().detaches).toBe(1);
 });
-test("installed missing BP public borrowing API fails with no reconnect fallback", async () => {
-  const module = (await import("browser-pilot/adapters/node")) as unknown as {
-    borrowNamedSession?: unknown;
-  };
-  if (!module.borrowNamedSession)
-    await expect(
-      nativeNamedSessionBorrower({ session: "work", targetPolicy: "selected" }),
-    ).rejects.toThrow("BP_NAMED_SESSION_UNAVAILABLE");
-});
-
 test("exact target mismatch rejects the lease before driver setup and detaches once", async () => {
   const o = owner();
   const adapter = namedSessionDriverFactory(o.borrow);

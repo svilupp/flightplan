@@ -126,31 +126,14 @@ describe("runFlow — eval step (happy path)", () => {
     expect(opts.script).toContain("args.value");
     expect(opts.args).toEqual({ value: "5555444433331111" });
 
+    // A direct driver call: the healing ladder never ranks candidates for it.
+    expect(driver.callsTo("resolveAll")).toHaveLength(0);
+
     // trace.jsonl carries a browser_action for the eval with action "eval".
     const trace = await readJsonl(join(result.runDir, "trace.jsonl"));
     const ba = trace.find((e) => e.type === "browser_action" && e.action === "eval");
     expect(ba).toBeDefined();
     expect(ba?.ok).toBe(true);
-  });
-
-  test("eval is never resolved through the ladder (no resolveAll/snapshot-driven resolution call)", async () => {
-    const { flowPath, outDir } = await writeFlow(EVAL_FLOW);
-    const driver = new MockDriver();
-    driver.setSnapshot({
-      url: "http://localhost:3000/checkout",
-      title: "",
-      timestamp: new Date(0).toISOString(),
-      accessibilityTree: [],
-      interactiveElements: [],
-      text: "filled",
-    });
-    driver.setEvalResult({ ok: true, value: true });
-
-    await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-
-    // L1 resolution ranks candidates via resolveAll; eval must never touch it — it is a direct
-    // driver call exempt from the healing ladder (L0 only, never escalates, never learned).
-    expect(driver.callsTo("resolveAll")).toHaveLength(0);
   });
 });
 
@@ -269,27 +252,6 @@ describe("runFlow — eval step (frame / evaluation failures)", () => {
     // The frame WAS entered and the script started running before throwing — its side effects (if
     // any) are unknown, so this is `uncertain`, not the cleaner `not_dispatched`.
     expect(step?.dispatchState).toBe("uncertain");
-  });
-
-  test("a rejected evalInFrame (thrown evaluation exception) is a normal step failure", async () => {
-    const { flowPath, outDir } = await writeFlow(EVAL_FLOW);
-    const driver = new MockDriver();
-    driver.setSnapshot({
-      url: "http://localhost:3000/checkout",
-      title: "",
-      timestamp: new Date(0).toISOString(),
-      accessibilityTree: [],
-      interactiveElements: [],
-      text: "waiting",
-    });
-    driver.enqueueEvalError(new Error("ReferenceError: args is not defined"));
-
-    const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-
-    expect(result.summary.verdict).toBe("failed");
-    const step = result.summary.steps.find((s) => s.stepId === "fill_card_number");
-    expect(step?.ok).toBe(false);
-    expect(String(step?.error ?? "")).toContain("args is not defined");
   });
 });
 

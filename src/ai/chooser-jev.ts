@@ -467,7 +467,8 @@ export class JevChooser implements CandidateChooser {
     }
 
     const index = parseOptionKey(answer.choice);
-    if (index === undefined || !candidates.some((c) => c.index === index)) {
+    // Only an option JEV was actually sent: not a collapsed duplicate or a truncated candidate.
+    if (index === undefined || !Object.hasOwn(body.questions.pick.criteria, answer.choice)) {
       return { kind: "error", reason: `jev: unknown/out-of-range choice key "${answer.choice}"` };
     }
 

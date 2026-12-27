@@ -92,25 +92,32 @@ describe("loadConfigFile", () => {
     expect(config.ai?.models?.resolver?.pricing?.in).toBe(0.09);
   });
 
-  test("rejects a config with the wrong kind", async () => {
-    const p = writeTmp(
-      "wrongkind.toml",
-      `version = 1\nkind = "flow"\nid = "x"\ndescription = "d"\n`,
-    );
-    await expect(loadConfigFile(p)).rejects.toThrow(ConfigValidationError);
-  });
-
-  test("rejects a config missing required header fields", async () => {
-    const p = writeTmp("noheader.toml", `[browser]\nreuse_window = true\n`);
-    await expect(loadConfigFile(p)).rejects.toThrow(ConfigValidationError);
-  });
-
-  test("rejects unknown top-level keys (strict)", async () => {
-    const p = writeTmp(
-      "unknown.toml",
-      `version = 1\nkind = "config"\nid = "x"\ndescription = "d"\nbogus = 1\n`,
-    );
-    await expect(loadConfigFile(p)).rejects.toThrow(ConfigValidationError);
+  // `at` lists every reported issue, so an unrelated mistake cannot satisfy a row.
+  const header = 'version = 1\nkind = "config"\nid = "x"\ndescription = "d"\n';
+  test.each([
+    { source: header.replace('"config"', '"flow"'), at: ["kind"] },
+    {
+      source: "[browser]\nreuse_window = true\n",
+      at: ["version", "kind", "id", "description"],
+    },
+    { source: `${header}bogus = 1\n`, at: ["bogus"] },
+    { source: `${header}[cache]\nbogus = 1\n`, at: ["cache.bogus"] },
+    { source: `${header}[cache]\nsignature = "loose"\n`, at: ["cache.signature"] },
+    { source: `${header}[timeouts]\naction_ms = 0\n`, at: ["timeouts.action_ms"] },
+    { source: `${header}[timeouts]\nbogus = 1\n`, at: ["timeouts.bogus"] },
+    { source: `${header}[resolve]\nbogus = 1\n`, at: ["resolve.bogus"] },
+    { source: `${header}[browser]\ndialog = "ignore"\n`, at: ["browser.dialog"] },
+    { source: `${header}[ai]\nprovider = "anthropic"\n`, at: ["ai.provider"] },
+  ])("rejects a config at $at", async ({ source, at }) => {
+    const error = await loadConfigFile(writeTmp("bad.toml", source)).catch((caught) => caught);
+    expect(error).toBeInstanceOf(ConfigValidationError);
+    const issues = (error as ConfigValidationError).issues as Array<{
+      path: PropertyKey[];
+      keys?: string[];
+    }>;
+    expect(issues.map((issue) => [...issue.path, ...(issue.keys ?? [])].join("."))).toEqual([
+      ...at,
+    ]);
   });
 
   test("accepts a [cache] block (L0 cache-hit quality — Layer 2)", async () => {
@@ -129,22 +136,6 @@ signature = "struct-only"
     const { config } = await loadConfigFile(p);
     expect(config.cache?.signature).toBe("struct-only");
     expect(config.cache?.ignore_regions).toEqual(["#live-feed", ".ticker", "[data-live]"]);
-  });
-
-  test("rejects an unknown key inside [cache] (strict)", async () => {
-    const p = writeTmp(
-      "cache-bad.toml",
-      `version = 1\nkind = "config"\nid = "x"\ndescription = "d"\n[cache]\nbogus = 1\n`,
-    );
-    await expect(loadConfigFile(p)).rejects.toThrow(ConfigValidationError);
-  });
-
-  test("rejects an invalid [cache] signature value (strict enum)", async () => {
-    const p = writeTmp(
-      "cache-bad2.toml",
-      `version = 1\nkind = "config"\nid = "x"\ndescription = "d"\n[cache]\nsignature = "loose"\n`,
-    );
-    await expect(loadConfigFile(p)).rejects.toThrow(ConfigValidationError);
   });
 });
 
@@ -204,7 +195,11 @@ describe("resolution-order precedence", () => {
 
 describe("[timeouts] — action/nav ceilings (fixes 30s hangs)", () => {
   test("separates document navigation from settle, preserving explicit legacy nav_ms", () => {
-    expect(resolveConfigWithDefaults([]).timeouts).toMatchObject({ goto_ms: 30000, nav_ms: 2000 });
+    expect(resolveConfigWithDefaults([]).timeouts).toMatchObject({
+      action_ms: 5000,
+      goto_ms: 30000,
+      nav_ms: 2000,
+    });
     expect(resolveConfigWithDefaults([{ timeouts: { nav_ms: 8000 } }]).timeouts).toMatchObject({
       goto_ms: 8000,
       nav_ms: 8000,
@@ -219,11 +214,6 @@ describe("[timeouts] — action/nav ceilings (fixes 30s hangs)", () => {
         { timeouts: { nav_ms: 3000 } },
       ]).timeouts,
     ).toMatchObject({ goto_ms: 15000, nav_ms: 3000 });
-  });
-  test("built-in defaults supply action_ms=5000 and nav_ms=2000", () => {
-    const resolved = resolveConfigWithDefaults([]);
-    expect(resolved.timeouts.action_ms).toBe(5000);
-    expect(resolved.timeouts.nav_ms).toBe(2000);
   });
 
   test("an author can tune action_ms down to 2500ms; the unset nav_ms keeps its default", () => {
@@ -276,22 +266,6 @@ nav_ms = 1500
     const { config } = await loadConfigFile(p);
     expect(config.timeouts?.settle_ms).toBe(250);
   });
-
-  test("rejects a non-positive action_ms (strict)", async () => {
-    const p = writeTmp(
-      "timeouts-bad.toml",
-      `version = 1\nkind = "config"\nid = "x"\ndescription = "d"\n[timeouts]\naction_ms = 0\n`,
-    );
-    await expect(loadConfigFile(p)).rejects.toThrow(ConfigValidationError);
-  });
-
-  test("rejects an unknown key inside [timeouts] (strict)", async () => {
-    const p = writeTmp(
-      "timeouts-bad2.toml",
-      `version = 1\nkind = "config"\nid = "x"\ndescription = "d"\n[timeouts]\nbogus = 1\n`,
-    );
-    await expect(loadConfigFile(p)).rejects.toThrow(ConfigValidationError);
-  });
 });
 
 describe("[resolve] — author-declared attribute hooks (Fix 2 BONUS)", () => {
@@ -322,14 +296,6 @@ attributes = ["data-cmd", "data-role"]
       { resolve: { attributes: ["data-hook"] } },
     ]);
     expect(resolved.resolve?.attributes).toEqual(["data-hook"]);
-  });
-
-  test("rejects an unknown key inside [resolve] (strict)", async () => {
-    const p = writeTmp(
-      "resolve-bad.toml",
-      `version = 1\nkind = "config"\nid = "x"\ndescription = "d"\n[resolve]\nbogus = 1\n`,
-    );
-    await expect(loadConfigFile(p)).rejects.toThrow(ConfigValidationError);
   });
 });
 
@@ -442,12 +408,6 @@ describe("mergeable vs replaceable", () => {
     );
     const { config } = await loadConfigFile(p);
     expect(config.browser?.dialog).toBe("accept");
-    // Out-of-vocab value is rejected.
-    const bad = writeTmp(
-      "browser-dialog-bad.toml",
-      `version = 1\nkind = "config"\nid = "x"\ndescription = "d"\n[browser]\ndialog = "ignore"\n`,
-    );
-    await expect(loadConfigFile(bad)).rejects.toThrow(ConfigValidationError);
   });
 
   test("connect (discriminated union) is REPLACED wholesale across differing modes", () => {
@@ -472,14 +432,6 @@ describe("[ai].provider enum + provider-dependent api_key_env default", () => {
       const loaded = await loadConfigFile(p);
       expect(loaded.config.ai?.provider).toBe(provider);
     }
-  });
-
-  test("an unknown provider value is rejected (strict enum)", async () => {
-    const p = writeTmp(
-      "ai-provider-bad.toml",
-      `version = 1\nkind = "config"\nid = "x"\ndescription = "d"\n[ai]\nprovider = "anthropic"\n`,
-    );
-    await expect(loadConfigFile(p)).rejects.toThrow(ConfigValidationError);
   });
 
   test("no [ai] block → default provider openrouter + OPENROUTER_API_KEY", () => {

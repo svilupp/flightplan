@@ -52,7 +52,7 @@ export class LlmChooser implements CandidateChooser {
       d.decision !== "pick" ||
       d.index === undefined ||
       (d.confidence ?? 0) < L2_MIN_CONFIDENCE ||
-      !candidates[d.index]
+      !candidates.some((c) => c.index === d.index)
     ) {
       return {
         kind: "abstain",

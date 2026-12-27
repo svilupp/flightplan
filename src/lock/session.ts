@@ -30,6 +30,7 @@ import {
   type ComposedLock,
   composeLocks,
   type ImportedLock,
+  lookupComposed,
 } from "./compose.ts";
 import { type CreateLockHookOptions, createLockHook } from "./hook.ts";
 import { emptyLock, LockParseError, loadLockFile } from "./parse.ts";
@@ -46,6 +47,8 @@ interface TrackedLock {
   path: string;
   lock: LockFile;
   dirty: boolean;
+  /** Targets this session changed. */
+  changed?: Set<string>;
 }
 
 /** A loaded imported-module lock plus the namespace its step ids compose under. */
@@ -121,14 +124,16 @@ export class LockSession {
   readonly hook: LockHook;
 
   private readonly composed: ComposedLock;
-  /** Tracked locks keyed by `lock.source` (root + imports). */
-  private readonly bySource = new Map<string, TrackedLock>();
-  private readonly rootSource: string;
+  private readonly root: TrackedLock;
+  private readonly imported: TrackedLock[];
+  /** The lock each composed entry came from. Neither `source` nor the namespace is unique. */
+  private readonly owners = new Map<ComposedEntry, TrackedLock>();
   private readonly mode: LockWriteMode;
   private readonly inferStrategy: (selector: string) => Strategy | null;
   private readonly now: (() => number) | undefined;
   private readonly redactNote: ((note: string) => string) | undefined;
   private readonly fs: FileSystemPort;
+  private readonly namespaceFor: CreateLockHookOptions["namespaceFor"];
 
   constructor(
     root: TrackedLock,
@@ -147,16 +152,17 @@ export class LockSession {
     this.now = options.now;
     this.redactNote = options.redactNote;
     this.fs = options.fs;
-    this.rootSource = root.lock.source;
+    this.namespaceFor = options.hookOptions?.namespaceFor;
+    this.root = root;
+    this.imported = imported.map(({ tracked }) => tracked);
 
-    this.bySource.set(root.lock.source, root);
-    const importedLocks: ImportedLock[] = [];
-    for (const { tracked, namespace } of imported) {
-      this.bySource.set(tracked.lock.source, tracked);
-      importedLocks.push({ namespace, lock: tracked.lock });
-    }
-
-    this.composed = composeLocks(root.lock, importedLocks);
+    this.composed = composeLocks(
+      root.lock,
+      imported.map(({ tracked, namespace }): ImportedLock => ({ namespace, lock: tracked.lock })),
+    );
+    for (const { tracked } of imported)
+      for (const entry of this.composed.entries)
+        if (tracked.lock.targets.includes(entry.target)) this.owners.set(entry, tracked);
     this.hook = createLockHook(this.composed, options.hookOptions ?? {});
   }
 
@@ -168,9 +174,7 @@ export class LockSession {
     step: string,
     basis: { schema_hash: string; url: string; frame: string; signature: string },
   ): Record<string, string> | undefined {
-    const entry = this.bySource
-      .get(this.rootSource)
-      ?.lock.extractions?.find((item) => item.step === step);
+    const entry = this.root.lock.extractions?.find((item) => item.step === step);
     if (!entry) return undefined;
     if (
       entry.schema_hash !== basis.schema_hash ||
@@ -188,8 +192,7 @@ export class LockSession {
     basis: { schema_hash: string; url: string; frame: string; signature: string },
     fields: Record<string, string>,
   ): void {
-    const tracked = this.bySource.get(this.rootSource);
-    if (!tracked) return;
+    const tracked = this.root;
     const entries = tracked.lock.extractions ?? [];
     const existing = entries.find((entry) => entry.step === step);
     const next = { step, ...basis, fields: { ...fields } };
@@ -226,8 +229,18 @@ export class LockSession {
     }
 
     const match: LockMatch = { url_glob: deriveUrlGlob(basis.url), sig: basis.sig };
-    const entry: ComposedEntry | undefined = this.composed.byKey.get(step.id);
     const boundTarget = "target" in step ? describeBoundTarget(step.target) : undefined;
+    // Use the hook's lookup, so an imported recipe drifts and heals in its own module's lock.
+    let entry = lookupComposed(this.composed, step.id, this.namespaceFor?.(step));
+    // A root step can share an id with a module step but name another target. That resolution belongs
+    // in the root lock and must not replace the module's recipe. L0 has already checked its own hits.
+    if (
+      entry &&
+      !entry.provenance.isRoot &&
+      !opts.resolvedAtL0 &&
+      entry.target.target !== (boundTarget ?? "")
+    )
+      entry = undefined;
     const target = opts.resolvedAtL0 ? (entry?.target.target ?? boundTarget) : boundTarget;
 
     const decision = decideLockWrite({
@@ -262,8 +275,9 @@ export class LockSession {
   async flush(): Promise<string[]> {
     if (this.mode !== "auto") return [];
     const written: string[] = [];
-    for (const tracked of this.bySource.values()) {
+    for (const tracked of new Set([this.root, ...this.imported])) {
       if (!tracked.dirty) continue;
+      if (tracked !== this.root) await this.keepOtherChanges(tracked);
       await writeLockFile(tracked.path, tracked.lock, this.fs);
       tracked.dirty = false;
       written.push(tracked.path);
@@ -271,17 +285,25 @@ export class LockSession {
     return written;
   }
 
+  /** An imported module can also run as a setup hook, which writes the same lock. Keep its changes. */
+  private async keepOtherChanges({ path, lock, changed }: TrackedLock): Promise<void> {
+    const disk = await loadLockFile(path, undefined, this.now, this.fs);
+    if (disk.source_hash !== lock.source_hash) return;
+    // Only the root lock records extraction maps in this session, so the saved ones are newer.
+    if (disk.extractions) lock.extractions = disk.extractions;
+    for (const target of disk.targets) if (!changed?.has(target.step)) upsertTarget(lock, target);
+  }
+
   /**
-   * Fold `target` into the in-memory lock it belongs to. Routes by the composed entry's
-   * provenance when known; an unknown step (a first-learn) lands in the root flow's lock. Marks
+   * Fold `target` into the in-memory lock it belongs to. Routes to the lock the
+   * composed entry came from; an unknown step (a first-learn) lands in the root flow's lock. Marks
    * the affected lock dirty.
    */
   private applyTarget(entry: ComposedEntry | undefined, target: LockTarget): void {
-    const source = entry?.provenance.source ?? this.rootSource;
-    const tracked = this.bySource.get(source) ?? this.bySource.get(this.rootSource);
-    if (!tracked) return;
+    const tracked = (entry && this.owners.get(entry)) ?? this.root;
     upsertTarget(tracked.lock, target);
     tracked.dirty = true;
+    tracked.changed = new Set(tracked.changed).add(target.step);
     // Keep the composed view consistent so a later lookup of the same step reflects the heal
     // ("resolve + heal in memory"); the linear flow rarely revisits a step, but stay coherent.
     if (entry) {

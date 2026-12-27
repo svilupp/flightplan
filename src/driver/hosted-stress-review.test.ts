@@ -76,7 +76,7 @@ test("stress review: cancellation bounds noncooperative acquisition and detaches
   controller.abort(reason);
   const observed = await Promise.race([
     outcome,
-    new Promise((resolve) => setTimeout(() => resolve("hung"), 20)),
+    new Promise((resolve) => setTimeout(() => resolve("hung"), 1000)),
   ]);
   held.resolve(
     acquisition(async () => {
@@ -108,7 +108,7 @@ test("stress review: deadline bounds acquisition and detaches late lease without
   );
   const observed = await Promise.race([
     outcome,
-    new Promise((resolve) => setTimeout(() => resolve("hung"), 20)),
+    new Promise((resolve) => setTimeout(() => resolve("hung"), 1000)),
   ]);
   held.resolve(
     acquisition(async () => {

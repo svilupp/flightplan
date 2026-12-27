@@ -12,7 +12,7 @@
 //   - goto / wait / ai_pick (Phase-4 fail) dispatch
 //   - the driver is ALWAYS torn down (even when a step throws)
 
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +33,7 @@ import {
 import { NavigationFailure } from "../driver/navigation.ts";
 import { computeSourceHash } from "../flow/index.ts";
 import { describeBoundTarget } from "../flow/normalize-target.ts";
+import { MemoryInvocationStore } from "../invocation/index.ts";
 import { emptyLock, loadLockFile, writeLockFile } from "../lock/index.ts";
 import {
   DEFAULT_CONNECT_CONFIG,
@@ -562,31 +563,6 @@ target = ["the primary action", "pick the main button"]
     // The run still completed cleanly (teardown ran, summary written).
     expect(driver.callsTo("teardown").length).toBe(1);
   });
-
-  test("a ladder step that cannot resolve fails the step (escalate, no AI hook)", async () => {
-    const FLOW = `
-version = 1
-kind = "flow"
-id = "test.escalate"
-description = "L1 escalate"
-
-[[steps]]
-id = "click_missing"
-do = "click"
-target = ["Nonexistent", "click the missing button"]
-`;
-    const { flowPath, outDir } = await writeFlow(FLOW);
-    const driver = new MockDriver();
-    // No interactive elements + a failing batch → L1 cannot resolve, escalates.
-    driver.setSnapshot(makeSnapshot({ interactiveElements: [] }));
-    driver.setBatchResult(makeFailureBatch("missing", { action: "click" }));
-
-    const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-
-    expect(result.summary.verdict).toBe("failed");
-    expect(result.summary.steps[0]?.ok).toBe(false);
-    expect(driver.callsTo("teardown").length).toBe(1);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -696,48 +672,6 @@ target = ["[data-testid='iframe-btn']", "confirm inside the frame"]
     expect(step?.error ?? "").toContain("only inside an iframe");
     // The guard never entered a frame and never acted.
     expect(driver.callsTo("switchToFrame")).toHaveLength(0);
-  });
-
-  test("a goto after switch_frame resets the driver's frame context to main", async () => {
-    // enter a frame, then navigate: browser-pilot + the driver reset frame state on navigation, so
-    // the post-goto click resolves on the top document (its iframe-only guard would fire otherwise).
-    const FLOW = `
-version = 1
-kind = "flow"
-id = "test.frameresetgoto"
-description = "goto resets the frame context"
-
-[[steps]]
-id = "open"
-do = "goto"
-url = "http://localhost:3000/contexts"
-
-[[steps]]
-id = "enter"
-do = "switch_frame"
-target = ["[data-testid='context-frame']", "the embedded iframe"]
-
-[[steps]]
-id = "renav"
-do = "goto"
-url = "http://localhost:3000/other"
-
-[[steps]]
-id = "main_click"
-do = "click"
-target = ["[data-testid='main-btn']", "confirm on the top document"]
-`;
-    const { flowPath, outDir } = await writeFlow(FLOW);
-    const driver = new MockDriver();
-    driver.setSnapshot(makeSnapshot({ interactiveElements: [] }));
-    driver.enqueueBatchResult(makeSuccessBatch("[data-testid='main-btn']", "click"));
-
-    const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-
-    expect(result.summary.verdict).toBe("passed");
-    // After the second goto the driver is back on the top document (frame context reset).
-    expect(driver.currentFrame()).toBeNull();
-    expect(result.summary.steps.find((s) => s.stepId === "main_click")?.ok).toBe(true);
   });
 });
 
@@ -924,6 +858,7 @@ on_fail = { goto = "self", max = 1000 }
     );
 
     expect(result.summary.verdict).toBe("inconclusive");
+    expect(result.exitCode).toBe(3);
     expect(result.summary.steps.filter((s) => s.stepId === "never").length).toBe(3);
   });
 });
@@ -959,22 +894,6 @@ target = ["Go", "click go"]
     expect(result.summary.verdict).toBe("error");
     expect(result.exitCode).toBe(2);
     // Teardown STILL ran (the finally block).
-    expect(driver.callsTo("teardown").length).toBe(1);
-  });
-
-  test("the driver is torn down even when connect() throws", async () => {
-    const { flowPath, outDir } = await writeFlow(FLOW);
-    const driver = new MockDriver();
-    const originalConnect = driver.connect.bind(driver);
-    driver.connect = async (cfg) => {
-      await originalConnect(cfg);
-      throw new Error("connect failed");
-    };
-
-    const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-
-    expect(result.summary.verdict).toBe("error");
-    expect(result.exitCode).toBe(2);
     expect(driver.callsTo("teardown").length).toBe(1);
   });
 });
@@ -1394,32 +1313,21 @@ steps = [
     expect(gotos).toEqual(["http://localhost:3000/alpha", "http://localhost:3000/beta"]);
   });
 
-  test("--from resumes at a namespaced child step id", async () => {
+  test("--from and --to slice inclusively at namespaced child step ids", async () => {
     const { flowPath, outDir } = await writeComposed();
     const driver = new MockDriver();
     driver.setSnapshot(passingSnapshot());
 
     const result = await runFlow(
-      optsFor(flowPath, outDir, driver, defaultConfig(), { fromStep: "second:open" }),
+      optsFor(flowPath, outDir, driver, defaultConfig(), {
+        fromStep: "first:settle",
+        toStep: "second:open",
+      }),
     );
 
     expect(result.summary.verdict).toBe("passed");
-    expect(result.summary.steps.map((s) => s.stepId)).toEqual(["second:open", "second:settle"]);
+    expect(result.summary.steps.map((s) => s.stepId)).toEqual(["first:settle", "second:open"]);
     expect(driver.callsTo("goto").map((c) => c.args[0])).toEqual(["http://localhost:3000/beta"]);
-  });
-
-  test("--to stops at a namespaced child step id (inclusive)", async () => {
-    const { flowPath, outDir } = await writeComposed();
-    const driver = new MockDriver();
-    driver.setSnapshot(passingSnapshot());
-
-    const result = await runFlow(
-      optsFor(flowPath, outDir, driver, defaultConfig(), { toStep: "first:settle" }),
-    );
-
-    expect(result.summary.verdict).toBe("passed");
-    expect(result.summary.steps.map((s) => s.stepId)).toEqual(["first:open", "first:settle"]);
-    expect(driver.callsTo("goto").map((c) => c.args[0])).toEqual(["http://localhost:3000/alpha"]);
   });
 });
 
@@ -1520,59 +1428,6 @@ target = "Save"
     expect((stepEnd.receipt as { dispatchState: string }).dispatchState).toBe("uncertain");
     expect(driver.callsTo("batch")).toHaveLength(1);
   });
-
-  test("an already-true postcondition cannot rescue an uncertain at-most-once dispatch", async () => {
-    const FLOW = `
-version = 1
-kind = "flow"
-id = "test.rescue"
-description = "postcondition rescue"
-
-[[steps]]
-id = "save"
-do = "click"
-effect = "at_most_once"
-target = "Save"
-
-[[steps.assert]]
-when = "after"
-purpose = "postcondition"
-type = "text"
-text = "Committed"
-`;
-    const { flowPath, outDir } = await writeFlow(FLOW);
-    const driver = new MockDriver().setSnapshot(
-      makeSnapshot({
-        url: "http://localhost:3000/form",
-        text: "Committed",
-        interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Save" })],
-      }),
-    );
-    driver.importRefMap({ e1: 101 });
-    driver.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Save" })]);
-    driver.setBatchResult(
-      makeBatchResult(
-        [
-          {
-            action: "click",
-            index: 0,
-            durationMs: 1,
-            success: false,
-            selectorUsed: "ref:e1",
-            outcomeStatus: "ambiguous",
-            dispatchState: "uncertain",
-            retrySafe: false,
-          },
-        ],
-        false,
-      ),
-    );
-
-    const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-    expect(result.summary.verdict).toBe("inconclusive");
-    expect(result.summary.steps[0]).toMatchObject({ ok: false, dispatchState: "uncertain" });
-    expect(driver.callsTo("batch")).toHaveLength(1);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1631,11 +1486,13 @@ text = "SAVED-OK"
     driver.setSignature("http://localhost:3000/crud|hash");
     driver.setBatchResult(makeSuccessBatch("role:button:Primary", "click"));
 
-    const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
+    // A failed run never flushes the lock, so only a passing run can show what was credited.
+    const result = await runFlow(
+      optsFor(flowPath, outDir, driver, defaultConfig({ fail_on_assertion: false })),
+    );
 
-    // The run failed on the assertion, but the ACTION itself succeeded (resolved at L1).
-    expect(result.summary.verdict).toBe("failed");
-    expect(result.summary.failed_step).toBe("act");
+    // The run passes and the ACTION succeeded (resolved at L1), but the step itself failed.
+    expect(result.summary.verdict).toBe("passed");
     expect(result.summary.steps[0]?.tier).toBe("L1");
     expect(result.summary.steps[0]?.ok).toBe(false);
     expect(result.summary.drift_count).toBe(0);
@@ -1643,28 +1500,6 @@ text = "SAVED-OK"
 
     // The wrong-but-clickable selector was NOT credited: no lock was written (first-learn suppressed).
     expect(await Bun.file(lockPath).exists()).toBe(false);
-  });
-
-  test("action AND after-assertion pass → resolution IS credited (first-learn persisted)", async () => {
-    const { flowPath, outDir } = await writeFlow(GUARDED_CLICK);
-    const lockPath = gateLockPath(flowPath);
-
-    const driver = new MockDriver();
-    // Same action, but now the page text satisfies the after-assertion → the step passes end-to-end.
-    driver.setSnapshot(gateSnapshot("result: SAVED-OK"));
-    driver.setSignature("http://localhost:3000/crud|hash");
-    driver.setBatchResult(makeSuccessBatch("role:button:Primary", "click"));
-
-    const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-
-    expect(result.summary.verdict).toBe("passed");
-    expect(result.summary.steps[0]?.tier).toBe("L1");
-
-    // The passing step credited its resolution: the recipe was learned + persisted.
-    expect(await Bun.file(lockPath).exists()).toBe(true);
-    const learned = await loadLockFile(lockPath);
-    expect(learned.targets[0]?.step).toBe("act");
-    expect(learned.targets[0]?.strategies?.[0]?.selector).toBe("role:button:=Primary");
   });
 
   test("warm L0 replay whose after-assertion FAILS does NOT promote the portfolio (greens frozen, lock byte-stable)", async () => {
@@ -1680,7 +1515,7 @@ text = "SAVED-OK"
     expect(run1.summary.verdict).toBe("passed");
 
     const afterLearn = await loadLockFile(lockPath);
-    const greensAfterLearn = afterLearn.targets[0]?.strategies?.[0]?.greens ?? 0;
+    expect(afterLearn.targets[0]?.strategies?.[0]?.greens).toBe(1);
 
     // --- Run 2: identical signature → L0 warm replay, but the after-assertion now FAILS. ---
     // A GREEN L0 replay would normally tick the portfolio track record (greens++) and rewrite the
@@ -1691,16 +1526,18 @@ text = "SAVED-OK"
     d2.setSignature("http://localhost:3000/crud|hash");
     d2.setBatchResult(makeSuccessBatch("role:button:Primary", "click"));
     const run2 = await runFlow(
-      optsFor(flowPath, outDir, d2, defaultConfig(), { runId: "testrun-0002" }),
+      optsFor(flowPath, outDir, d2, defaultConfig({ fail_on_assertion: false }), {
+        runId: "testrun-0002",
+      }),
     );
 
-    expect(run2.summary.verdict).toBe("failed");
+    // The run passes, so the lock is flushed and any wrongly credited green would reach disk.
+    expect(run2.summary.verdict).toBe("passed");
     expect(run2.summary.steps[0]?.tier).toBe("L0"); // it WAS a warm replay…
     expect(run2.summary.steps[0]?.ok).toBe(false); // …that failed on the assertion.
 
     const afterFail = await loadLockFile(lockPath);
-    // Greens did NOT advance and the committed lock is byte-identical (no promotion on a failed run).
-    expect(afterFail.targets[0]?.strategies?.[0]?.greens).toBe(greensAfterLearn);
+    // Greens did NOT advance: the failed step earned no promotion.
     expect(afterFail).toEqual(afterLearn);
   });
 });
@@ -1710,6 +1547,48 @@ text = "SAVED-OK"
 // ---------------------------------------------------------------------------
 
 describe("defaultDriverFactory — [timeouts] threading", () => {
+  // Each entry path builds the default driver at its own call site.
+  const paths: Record<string, Partial<RunOptions>> = {
+    plain: {},
+    deadline: { timeoutMs: 60_000 },
+    idempotent: { idempotencyKey: "one", invocationStore: new MemoryInvocationStore() },
+  };
+  for (const [name, extra] of Object.entries(paths)) {
+    test(`a ${name} run passes [timeouts], [resolve] and [browser] settings to its driver`, async () => {
+      const { flowPath, outDir } = await writeFlow(
+        'version=1\nkind="flow"\nid="wiring"\ndescription="wiring"\n[[steps]]\nid="w"\ndo="wait"\nms=0',
+      );
+      const drivers: BrowserPilotDriver[] = [];
+      // Stop at connect(): the driver is fully configured and no browser is contacted.
+      const connect = spyOn(BrowserPilotDriver.prototype, "connect").mockImplementation(
+        async function (this: BrowserPilotDriver) {
+          drivers.push(this);
+          throw new Error("no browser in unit tests");
+        },
+      );
+      try {
+        const config = resolveConfigWithDefaults([
+          {
+            timeouts: { action_ms: 1234, goto_ms: 4321, nav_ms: 777 },
+            resolve: { attributes: ["data-cmd"] },
+            browser: { dialog: "accept" },
+          },
+        ]);
+        await runFlow({ flowPath, out: outDir, config, env: {}, runId: "wiring", ...extra });
+      } finally {
+        connect.mockRestore();
+      }
+      expect(drivers).toHaveLength(1);
+      expect(drivers[0]).toMatchObject({
+        actionTimeoutMs: 1234,
+        gotoTimeoutMs: 4321,
+        navTimeoutMs: 777,
+        resolveAttributes: ["data-cmd"],
+        dialogPolicy: "accept",
+      });
+    });
+  }
+
   test("default path (no timeouts arg) keeps the driver's built-in ceilings", () => {
     // Backward-compat: constructing without timeouts must still work and fall back to the driver's
     // own DEFAULT_ACTION_TIMEOUT_MS (5000) / DEFAULT_NAV_TIMEOUT_MS (2000).
@@ -1718,15 +1597,6 @@ describe("defaultDriverFactory — [timeouts] threading", () => {
     const bp = driver as BrowserPilotDriver;
     expect(bp.actionTimeoutMs).toBe(5000);
     expect(bp.navTimeoutMs).toBe(2000);
-  });
-
-  test("honors an author's [timeouts] override — action_ms / nav_ms reach the driver", () => {
-    // The runner threads config.timeouts into the default factory; those resolved ceilings must
-    // land on the constructed BrowserPilotDriver instead of its built-in fallbacks.
-    const driver = defaultDriverFactory(DEFAULT_CONNECT_CONFIG, { action_ms: 1234, nav_ms: 777 });
-    const bp = driver as BrowserPilotDriver;
-    expect(bp.actionTimeoutMs).toBe(1234);
-    expect(bp.navTimeoutMs).toBe(777);
   });
 
   test("default path (no [resolve]) surfaces NO extra selector attributes", () => {

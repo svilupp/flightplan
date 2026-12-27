@@ -547,6 +547,22 @@ function attemptOutcome(ok: boolean, escalated: boolean): string {
   return "unresolved";
 }
 
+/** Redact an action result's text before it reaches any artifact. Ids stay intact for correlation. */
+function redactActionDetail(
+  detail: LadderResult["execution"] | LadderResult["attempts"][number],
+  redactor: Redactor,
+): void {
+  if (!redactor.enabled) return;
+  for (const key of ["error", "retryReason", "receipt", "attempts", "matchedConditions"] as const) {
+    const value = (detail as Partial<Record<typeof key, unknown>>)[key];
+    if (value === undefined) continue;
+    const text = JSON.stringify(value, (name, part: unknown) =>
+      typeof part === "string" && !name.endsWith("Id") ? redactor.redactText(part) : part,
+    );
+    Object.assign(detail, { [key]: JSON.parse(text) as unknown });
+  }
+}
+
 /**
  * Emit a `browser_action` (the coupled act) + one `resolution_attempt` per ladder tier tried.
  * Returns nothing — pure side-effect on the trace writer.
@@ -1551,6 +1567,8 @@ async function performStepAction(
       let result: LadderResult;
       const resolve = async (): Promise<LadderResult> => {
         const resolved = hooks.preResolved ?? (await ladder.resolveStep(step, ctx));
+        for (const detail of [resolved.execution, ...resolved.attempts])
+          redactActionDetail(detail, services.redactor);
         hooks.recordAction(resolved.execution);
         return resolved;
       };
@@ -1641,11 +1659,12 @@ async function performStepAction(
       // The step could not resolve+act. With AI wired this may be a TERMINAL L4 advisor verdict
       // (the advisor classified the failure but never acts); without AI it is an L1 escalation the
       // P2 default could not consume. Either way the step fails — the advisory only annotates.
-      const detail =
+      const detail = services.redactor.redactText(
         exec.error ??
-        (exec.escalate
-          ? "step escalated past the deterministic ladder but no AI tier resolved it"
-          : "step failed to resolve at L1");
+          (exec.escalate
+            ? "step escalated past the deterministic ladder but no AI tier resolved it"
+            : "step failed to resolve at L1"),
+      );
       const out: StepActionOutcome = {
         ok: false,
         tier: exec.tier,
@@ -1751,8 +1770,10 @@ function restoreState(state: RunState, snap: StateSnapshot): void {
 function isVisionBatchable(step: Step): step is Step & { tier_hint: "vision" } {
   // The `&&` chain: a hinted targeting verb, AND — to keep a group to pure targeting actions on ONE
   // unchanged page (the batch resolver's single up-front screenshot + snapshot precondition) — a
-  // step WITHOUT per-step assertions (whose before/after must bracket ITS own action) and WITHOUT an
-  // `on_fail` (whose jump needs per-step dispatch). Such steps fall to the single-step path instead.
+  // step WITHOUT per-step assertions, captures or a dialog policy (which must bracket ITS own action)
+  // and WITHOUT an `on_fail` (whose jump needs per-step dispatch). An `at_most_once` step always
+  // resolves on its own turn, and so does a step with a runtime capture or other unresolved text,
+  // because the batch reads the flow's raw steps. Such steps fall to the single-step path instead.
   return (
     LADDER_VERBS.has(step.do) &&
     "tier_hint" in step &&
@@ -1760,6 +1781,10 @@ function isVisionBatchable(step: Step): step is Step & { tier_hint: "vision" } {
     !("resolve" in step && step.resolve === "ai") &&
     !("assert" in step && step.assert && step.assert.length > 0) &&
     !("on_fail" in step && step.on_fail) &&
+    capturesForStep(step).length === 0 &&
+    step.dialog === undefined &&
+    step.effect !== "at_most_once" &&
+    !JSON.stringify(restoreInputLiterals(step)).includes("${") &&
     popupForStep(step) === undefined
   );
 }
@@ -1772,8 +1797,13 @@ function isVisionBatchable(step: Step): step is Step & { tier_hint: "vision" } {
  * Returns 0 when the step at `start` is not batchable.
  */
 function visionBatchRunLength(steps: Step[], start: number): number {
+  // Results are kept by step id, and input values can make ids equal, so a repeat ends the run.
+  const ids = new Set<string>();
   let end = start;
-  while (end < steps.length && isVisionBatchable(steps[end]!)) end += 1;
+  while (end < steps.length && isVisionBatchable(steps[end]!) && !ids.has(steps[end]!.id)) {
+    ids.add(steps[end]!.id);
+    end += 1;
+  }
   return end - start;
 }
 
@@ -1788,7 +1818,25 @@ function visionBatchRunLength(steps: Step[], start: number): number {
  * the global `max_steps` budget is the ultimate backstop (every step attempt, including re-entries,
  * counts against it). With no `on_fail` anywhere the loop walks 0..N-1 exactly as before.
  */
-async function executeSteps(
+async function executeSteps(...args: ExecuteStepsArgs): Promise<void> {
+  const [, , , , , , state, , , , services] = args;
+  const batchResults: BatchResults = new Map();
+  try {
+    await runStepLoop(batchResults, ...args);
+  } finally {
+    // The run stopped before these steps' turns, but the batch had already acted on them.
+    for (const { step, execution } of batchResults.values()) {
+      if (!mayHaveDispatched(execution.dispatchState)) continue;
+      redactActionDetail(execution, services.redactor);
+      recordStepSummary(state, step, execution.ok, "L3", execution.error, false, 0, execution);
+    }
+  }
+}
+
+/** Batched steps that have acted but not had their own turn yet, by step id. */
+type BatchResults = Map<string, LadderResult & { step: Step }>;
+
+type ExecuteStepsArgs = [
   steps: Step[],
   driver: Driver,
   ladder: ReturnType<typeof createLadder>,
@@ -1800,6 +1848,23 @@ async function executeSteps(
   runtime: AiRuntime | undefined,
   maxSteps: number | undefined,
   services: RunServices,
+];
+
+async function runStepLoop(
+  batchResults: BatchResults,
+  ...[
+    steps,
+    driver,
+    ladder,
+    writers,
+    assertCtx,
+    clock,
+    state,
+    session,
+    runtime,
+    maxSteps,
+    services,
+  ]: ExecuteStepsArgs
 ): Promise<void> {
   // Jump table: step id → index. Ids are unique (enforced by the linter); on a duplicate the first
   // wins (matches steps/unique-ids' first-seen attribution). Absent-id steps are simply not targets.
@@ -1811,12 +1876,11 @@ async function executeSteps(
   // failing step's `on_fail.max` so a self-retry / recovery loop can never spin forever.
   const reentries = new Map<string, number>();
   const protectedDispatches = new Set<Step>();
-  // Vision batching (PLAN_v003 §4 v003-3): pre-resolved `LadderResult`s keyed by step id, populated
+  // Vision batching (PLAN_v003 §4 v003-3): `batchResults` holds pre-resolved `LadderResult`s keyed by step id, populated
   // ONCE when the loop first reaches the head of a ≥2-step same-page vision batch (the shared
   // screenshot + vision call + acts all happen there). Each entry is consumed (deleted) when its
   // step runs, so an `on_fail` jump BACK into a batched step re-resolves it freshly against the now-
   // changed page rather than replaying a stale pre-resolved pick. Empty when no step is vision-hinted.
-  const batchResults = new Map<string, LadderResult>();
 
   // L5 path-repair (PLAN_v003 v003-6): a bounded, redaction-safe recent-action history handed to the
   // planner as context, and a set of divergences already repaired (so a re-detected divergence on
@@ -1935,7 +1999,8 @@ async function executeSteps(
       services.activeSpan.current = services.runSpan;
     };
 
-    let performedAction: StepActionOutcome | undefined;
+    // A batched step has already acted. Keep that evidence if anything fails before it is consumed.
+    let performedAction: StepActionOutcome | undefined = batchResults.get(step.id)?.execution;
     let stepRecorded = false;
     const write = isWrite(step);
     try {
@@ -2010,15 +2075,19 @@ async function executeSteps(
         // never populates the cache → the normal per-step path runs unchanged. Kept inside this
         // `try` so a `BudgetExceededError` from the shared screenshot/vision call maps to
         // `inconclusive` via the same handler as a single-step AI call.
+        // The batch acts on its whole group now, so it must not include steps past `max_steps`.
+        const groupLen = Math.min(
+          visionBatchRunLength(steps, cursor),
+          (maxSteps ?? Infinity) - stepsAttempted + 1,
+        );
         if (
           !isGuardedDriver(driver) &&
           driver.currentFrame() === null &&
+          !services.record && // a frame must show the page before the next action
           runtime?.hooks.resolveBatchL3 &&
           !batchResults.has(step.id) &&
-          isVisionBatchable(step) &&
-          visionBatchRunLength(steps, cursor) >= 2
+          groupLen >= 2
         ) {
-          const groupLen = visionBatchRunLength(steps, cursor);
           const group = steps.slice(cursor, cursor + groupLen);
           const ctx: ResolveContext = { driver, now: () => clock.now() };
           ctx.sleep = (ms) => clock.sleep(ms);
@@ -2033,9 +2102,10 @@ async function executeSteps(
           const groupResults = await resolveVisionBatch(group, ctx, (s, c) =>
             activeRuntime.hooks.resolveBatchL3!(s, c),
           );
+          // A stopped batch returns fewer results; each remaining step resolves on its own turn.
           group.forEach((g, i) => {
             const r = groupResults[i];
-            if (r) batchResults.set(g.id, r);
+            if (r) batchResults.set(g.id, { ...r, step: g });
           });
         }
         const preResolved = batchResults.get(step.id);
@@ -2076,7 +2146,9 @@ async function executeSteps(
         if (err instanceof RunInterruptedError) throw err;
         if (write && mayHaveDispatched(performedAction?.dispatchState)) throw err;
         // Any other driver/ladder throw is an INFRA error → abort the run with verdict `error`.
-        const detail = err instanceof Error ? err.message : String(err);
+        const detail = services.redactor.redactText(
+          err instanceof Error ? err.message : String(err),
+        );
         const unsupportedOptions =
           err instanceof OwnerActionError && err.reason === "action_options_unsupported";
         action = {
@@ -2378,7 +2450,8 @@ async function executeSteps(
         stepOk &&
         runtime?.planner &&
         services.plan.enabled &&
-        isPathMutatingStep(step)
+        isPathMutatingStep(step) &&
+        !batchResults.has(steps[cursor + 1]?.id ?? "") // the batch already acted on the next step
       ) {
         const spliced = await maybeRepairPath(
           steps,
@@ -2425,6 +2498,7 @@ async function executeSteps(
           error: detail,
           ...(step.effect !== undefined ? { effect: step.effect } : {}),
         });
+        batchResults.delete(step.id);
         recordStepSummary(state, step, false, metadata.tier, detail, false, durationMs, metadata);
         endStep(false, durationMs, false, metadata.tier);
         break;
@@ -2434,6 +2508,8 @@ async function executeSteps(
       if (isBudgetExceeded(err)) {
         state.budgetExceeded = err.limit;
         state.aborted = true;
+        // The path check runs after the step is recorded. Its outcome stands; the run reports the limit.
+        if (stepRecorded) break;
         const detail = `budget exceeded: ${err.limit}`;
         await emitStepEnd(writers, step.id, false, clock.now() - stepStart, {
           healed: false,
@@ -2445,6 +2521,7 @@ async function executeSteps(
               ? { anchor: describeTarget(step.target) }
               : {}),
         });
+        batchResults.delete(step.id);
         recordStepSummary(state, step, false, undefined, detail, false, clock.now() - stepStart);
         endStep(false, clock.now() - stepStart, false);
         break;
@@ -2465,6 +2542,7 @@ async function executeSteps(
         state.aborted = true;
         const durationMs = clock.now() - stepStart;
         const metadata = { ...performedAction, retrySafe: false };
+        batchResults.delete(step.id);
         recordStepSummary(state, step, false, metadata.tier, detail, false, durationMs, metadata);
         await emitStepEnd(writers, step.id, false, durationMs, {
           ...metadata,
@@ -3363,7 +3441,8 @@ async function runFlowImpl(
     if (err && typeof err === "object" && "providerCleanup" in err) cleanupFailure = err;
     // connect() or a fatal harness error → verdict `error` (not a flow `failed`).
     const detail = err instanceof Error ? err.message : String(err);
-    if (!state.inconclusiveReason) state.runError ??= `connect/harness error: ${detail}`;
+    if (!state.inconclusiveReason)
+      state.runError ??= redactor.redactText(`connect/harness error: ${detail}`);
   } finally {
     // Ordinary flow failure still needs its hook. Cancellation fences new hook mutations;
     // RunControl owns bounded driver cleanup on that path.
