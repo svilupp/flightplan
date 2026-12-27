@@ -72,6 +72,15 @@ describe("visible", () => {
     );
     const { opts: o } = opts(d, 0);
     expect((await visible(".NET downloads", o)).pass).toBe(true);
+    // A class that starts the same way is still CSS, so accessible text cannot satisfy it.
+    d.setSnapshot(
+      makeSnapshot({
+        interactiveElements: [
+          makeInteractiveElement({ ref: "e1", role: "link", name: ".NET-core guide" }),
+        ],
+      }),
+    );
+    expect((await visible(".NET-core", o)).pass).toBe(false);
     // Absence needs an explicit prefix, so a bare name can never pass by accident.
     await expect(hidden(".NET downloads", o)).rejects.toThrow("explicit selector");
   });

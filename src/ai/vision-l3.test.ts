@@ -242,6 +242,39 @@ describe("resolveBatchL3 — degrade + escalate", () => {
     expect(calls).toHaveLength(1); // no shared call was made for the group
   });
 
+  const rows = (...refs: string[]) =>
+    refs.map((ref) => makeRankedCandidate({ ref, role: "button", name: "Save" }));
+
+  test("a later pick is checked against the candidates the model was shown", async () => {
+    const d = twoIconPage();
+    d.setSnapshot(
+      makeSnapshot({
+        interactiveElements: ["e1", "e2", "e3"].map((ref) =>
+          makeInteractiveElement({ ref, role: "button", name: "Save" }),
+        ),
+      }),
+    );
+    d.onBatch((steps) => makeSuccessBatch(String(steps[0]!.selector)));
+    // Number 1 was a hidden repeat of e2 when the model answered, and is offered only afterwards.
+    d.onResolveAll(() =>
+      d.callsTo("batch").length === 0 ? rows("e2", "e2", "e1") : rows("e3", "e2", "e1"),
+    );
+    const { fn } = makeFakeGenerate([
+      {
+        output: {
+          picks: [
+            { key: "s1", decision: "pick", index: 0, confidence: 0.9 },
+            { key: "s2", decision: "pick", index: 1, confidence: 0.9 },
+          ],
+        },
+      },
+    ]);
+    const { rt } = buildVisionRuntime(fn, new RecordingSink());
+    const steps = [clickStep("s1", "save disk icon"), clickStep("s2", "save icon")];
+    expect(await resolveBatchL3(rt, steps, ctxFor(d))).toHaveLength(1);
+    expect(d.callsTo("batch")).toHaveLength(1);
+  });
+
   test("a number the model was not offered is refused", async () => {
     const d = twoIconPage();
     // Two rows for e1: the packet offers 0 and 2 only.

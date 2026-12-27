@@ -303,6 +303,9 @@ export async function resolveBatchL3(
   steps: Step[],
   ctx: ResolveContext,
 ): Promise<StepExecution[]> {
+  // Answers are matched by step id, and input values can make ids equal. Stop before a repeat.
+  const repeat = steps.findIndex((step, i) => steps.findIndex((s) => s.id === step.id) < i);
+  if (repeat !== -1) steps = steps.slice(0, repeat);
   if (steps.length === 0) return [];
   // Nothing to batch — a lone target is just a single-target L3 (no wasted multi-target prompt).
   // An at_most_once target never shares a batch, so the steps after it wait for their own turn.
@@ -370,7 +373,7 @@ export async function resolveBatchL3(
   for (const target of later) {
     if (!results.at(-1)!.ok || target.step.effect === "at_most_once") break;
     const pick = byKey?.get(target.key);
-    if (!pick) break;
+    if (!pick || !target.packet.some((c) => c.index === pick.index)) break;
     const fresh = await gatherCandidates(target.step, ctx, { maxResults: 12 }).catch(
       () => undefined,
     );

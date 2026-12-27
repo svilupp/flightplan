@@ -1641,11 +1641,12 @@ async function performStepAction(
       // The step could not resolve+act. With AI wired this may be a TERMINAL L4 advisor verdict
       // (the advisor classified the failure but never acts); without AI it is an L1 escalation the
       // P2 default could not consume. Either way the step fails — the advisory only annotates.
-      const detail =
+      const detail = services.redactor.redactText(
         exec.error ??
-        (exec.escalate
-          ? "step escalated past the deterministic ladder but no AI tier resolved it"
-          : "step failed to resolve at L1");
+          (exec.escalate
+            ? "step escalated past the deterministic ladder but no AI tier resolved it"
+            : "step failed to resolve at L1"),
+      );
       const out: StepActionOutcome = {
         ok: false,
         tier: exec.tier,
@@ -1779,11 +1780,7 @@ function isVisionBatchable(step: Step): step is Step & { tier_hint: "vision" } {
  */
 function visionBatchRunLength(steps: Step[], start: number): number {
   let end = start;
-  const ids = new Set<string>(); // results are keyed by id, and input values can make ids equal
-  while (end < steps.length && isVisionBatchable(steps[end]!) && !ids.has(steps[end]!.id)) {
-    ids.add(steps[end]!.id);
-    end += 1;
-  }
+  while (end < steps.length && isVisionBatchable(steps[end]!)) end += 1;
   return end - start;
 }
 
@@ -1799,15 +1796,14 @@ function visionBatchRunLength(steps: Step[], start: number): number {
  * counts against it). With no `on_fail` anywhere the loop walks 0..N-1 exactly as before.
  */
 async function executeSteps(...args: ExecuteStepsArgs): Promise<void> {
-  const [steps, , , , , , state, , , , services] = args;
-  const batchResults = new Map<string, LadderResult>();
+  const [, , , , , , state, , , , services] = args;
+  const batchResults: BatchResults = new Map();
   try {
     await runStepLoop(batchResults, ...args);
   } finally {
     // The run stopped before these steps' turns, but the batch had already acted on them.
-    for (const [id, { execution }] of batchResults) {
-      const step = steps.find((s) => s.id === id);
-      if (step && mayHaveDispatched(execution.dispatchState))
+    for (const { step, execution } of batchResults.values()) {
+      if (mayHaveDispatched(execution.dispatchState))
         recordStepSummary(
           state,
           step,
@@ -1821,6 +1817,9 @@ async function executeSteps(...args: ExecuteStepsArgs): Promise<void> {
     }
   }
 }
+
+/** Batched steps that have acted but not had their own turn yet, by step id. */
+type BatchResults = Map<string, LadderResult & { step: Step }>;
 
 type ExecuteStepsArgs = [
   steps: Step[],
@@ -1837,7 +1836,7 @@ type ExecuteStepsArgs = [
 ];
 
 async function runStepLoop(
-  batchResults: Map<string, LadderResult>,
+  batchResults: BatchResults,
   ...[
     steps,
     driver,
@@ -2091,7 +2090,7 @@ async function runStepLoop(
           // A stopped batch returns fewer results; each remaining step resolves on its own turn.
           group.forEach((g, i) => {
             const r = groupResults[i];
-            if (r) batchResults.set(g.id, r);
+            if (r) batchResults.set(g.id, { ...r, step: g });
           });
         }
         const preResolved = batchResults.get(step.id);

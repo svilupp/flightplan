@@ -47,6 +47,8 @@ interface TrackedLock {
   path: string;
   lock: LockFile;
   dirty: boolean;
+  /** Targets this session changed. */
+  changed?: Set<string>;
 }
 
 /** A loaded imported-module lock plus the namespace its step ids compose under. */
@@ -275,11 +277,19 @@ export class LockSession {
     const written: string[] = [];
     for (const tracked of new Set([this.root, ...this.imported])) {
       if (!tracked.dirty) continue;
+      if (tracked !== this.root) await this.keepOtherChanges(tracked);
       await writeLockFile(tracked.path, tracked.lock, this.fs);
       tracked.dirty = false;
       written.push(tracked.path);
     }
     return written;
+  }
+
+  /** An imported module can also run as a setup hook, which writes the same lock. Keep its changes. */
+  private async keepOtherChanges({ path, lock, changed }: TrackedLock): Promise<void> {
+    const disk = await loadLockFile(path, undefined, this.now, this.fs);
+    if (disk.source_hash !== lock.source_hash) return;
+    for (const target of disk.targets) if (!changed?.has(target.step)) upsertTarget(lock, target);
   }
 
   /**
@@ -291,6 +301,7 @@ export class LockSession {
     const tracked = (entry && this.owners.get(entry)) ?? this.root;
     upsertTarget(tracked.lock, target);
     tracked.dirty = true;
+    tracked.changed = new Set(tracked.changed).add(target.step);
     // Keep the composed view consistent so a later lookup of the same step reflects the heal
     // ("resolve + heal in memory"); the linear flow rarely revisits a step, but stay coherent.
     if (entry) {

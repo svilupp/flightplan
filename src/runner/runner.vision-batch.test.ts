@@ -647,6 +647,25 @@ ${(index === 0 ? options.first : options.second) ?? ""}`,
     ]);
   });
 
+  test("a driver error that quotes a secret is redacted in the run files", async () => {
+    const { result } = await runTwo({
+      toml: flow({
+        first: "secret = true",
+      }).replace(
+        'do = "click"\ntarget = "bin icon"',
+        'do = "fill"\nvalue = "hunter2-secret"\ntarget = "bin icon"',
+      ),
+      click: () => {
+        throw new Error("could not type hunter2-secret");
+      },
+    });
+    const files = await Promise.all(
+      ["run.jsonl", "summary.json"].map((name) => readFile(join(result.runDir, name), "utf8")),
+    );
+    expect(files[1]).toContain("could not type");
+    expect(files.join()).not.toContain("hunter2-secret");
+  });
+
   test("a browser lost after three clicks still reports the third click", async () => {
     const toml = `${flow()}\n[[steps]]\nid = "again"\ndo = "click"\ntarget = "pencil icon"\ntier_hint = "vision"\neffect = "idempotent"\n`;
     const { result, clicked } = await runTwo({

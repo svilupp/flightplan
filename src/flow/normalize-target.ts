@@ -122,7 +122,7 @@ export function looksLikeUnprefixedSelector(value: string): boolean {
 
 /** One CSS compound (`li.item`, `#id`, `my-panel`). A bare word counts only as a lowercase tag. */
 function isCssCompound(part: string): boolean {
-  if (/^\.NET\b/.test(part)) return false; // the product name, not a class
+  if (part === ".NET") return false; // the product name, not a class
   const m = /^([A-Za-z*][\w-]*)?((?:[#.](?:[\w\u0080-\uffff-]|\\.)+|::?[\w-]+|\[[\w-]+\])*)$/.exec(
     part,
   );

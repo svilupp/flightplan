@@ -256,7 +256,7 @@ function parseTarget(target: string): ParsedTarget {
       );
     return { kind: "synthetic", raw };
   }
-  if (/^[[.#]/.test(target) && !/^\.NET\b/.test(target)) {
+  if (/^[[.#]/.test(target) && !/^\.NET(\s|$)/.test(target)) {
     return { kind: "synthetic", raw: target };
   }
   if (looksLikeUnprefixedAssertionSelector(target)) {

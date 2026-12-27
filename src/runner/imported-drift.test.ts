@@ -47,13 +47,14 @@ async function fixture(modules: string[], rootTarget = "the Save button") {
     );
   }
   return {
+    fs,
     read: (name: string) => fs.readTextFile(`/${name}.lock.toml`),
     rootLockExists: () =>
       fs.readTextFile("/root.lock.toml").then(
         () => true,
         () => false,
       ),
-    async run(frozen: boolean) {
+    async run(frozen: boolean, duringRun?: () => Promise<void>) {
       const names = ["Save", "Archive"];
       const driver = new MockDriver()
         .setSnapshot(
@@ -77,6 +78,13 @@ async function fixture(modules: string[], rootTarget = "the Save button") {
             ),
         )
         .setBatchResult(makeSuccessBatch("role:button:=Save"));
+      if (duringRun) {
+        const connect = driver.connect.bind(driver);
+        driver.connect = async (config) => {
+          await duringRun();
+          await connect(config);
+        };
+      }
       const { summary } = await runFlow({
         flowPath: "/root.toml",
         fs,
@@ -169,4 +177,27 @@ test("a heal goes to the lock that held the recipe when two modules share an id"
   );
   expect(result.healed).toBe(true);
   expect(await session.flush()).toEqual(["/save.lock.toml"]);
+});
+
+test("a heal in an imported lock keeps what a setup hook wrote to the same file", async () => {
+  const f = await fixture(["billing"]);
+  const fs = f.fs;
+  // The setup hook runs the same module and saves another step after the root session opened.
+  const other = {
+    step: "other",
+    target: "x",
+    match: { url_glob: url, sig: "s" },
+    strategies: [{ kind: "testid" as const, selector: "[data-testid='new']", greens: 1 }],
+  };
+  const saved = await f.run(false, async () => {
+    const lock = parseLockFile(await f.read("billing"), "billing");
+    lock.targets.push(other);
+    await fs.writeTextFile("/billing.lock.toml", serializeLock(lock));
+  });
+  expect(saved.verdict).toBe("passed");
+  const lock = parseLockFile(await f.read("billing"), "billing");
+  expect(lock.targets.map((t) => [t.step, t.strategies?.[0]?.selector])).toEqual([
+    ["other", "[data-testid='new']"],
+    ["save", "role:button:=Save"],
+  ]);
 });
