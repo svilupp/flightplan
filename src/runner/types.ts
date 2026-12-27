@@ -103,7 +103,7 @@ export interface RunOptions {
   signal?: AbortSignal;
   /** Whole-run wall-clock deadline in milliseconds, including loading and artifact writes. */
   timeoutMs?: number;
-  /** Maximum wait for driver cleanup after interruption (default 1000 ms). */
+  /** Maximum wait for driver cleanup after interruption (default 3000 ms). */
   cleanupTimeoutMs?: number;
   /**
    * The fully-resolved config (built-in → global → imported → flow → CLI). The runner reads

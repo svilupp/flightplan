@@ -43,7 +43,7 @@ export class RunControl {
   constructor(opts: Pick<RunOptions, "signal" | "timeoutMs" | "cleanupTimeoutMs">) {
     validateTimeout(opts.timeoutMs, "timeoutMs");
     validateTimeout(opts.cleanupTimeoutMs, "cleanupTimeoutMs");
-    this.cleanupTimeoutMs = opts.cleanupTimeoutMs ?? 1000;
+    this.cleanupTimeoutMs = opts.cleanupTimeoutMs ?? 3000;
     this.deadline = opts.timeoutMs === undefined ? undefined : Date.now() + opts.timeoutMs;
     this.stopped = new Promise((_, reject) => {
       this.rejectStopped = reject;
