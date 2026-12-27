@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { memoryFileSystem } from "../adapters/memory.ts";
+import { FakeClock } from "../assert/clock.ts";
 import { resolveConfigWithDefaults } from "../config/resolve.ts";
 import { MockDriver } from "../driver/mock-driver.ts";
 import {
@@ -54,6 +55,7 @@ async function run(step: string, guard?: ActionGuardOptions, yieldHost?: YieldHo
     fs,
     out: "/runs",
     env: {},
+    clock: new FakeClock(), // the 1 ms assertion deadline must not race real time
     driverFactory: () => driver,
     actionGuard: guard,
     yieldHost,

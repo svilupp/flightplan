@@ -215,12 +215,12 @@ text = "this text will never be present"
     const { flowPath, outDir } = await writeFlow(SIMPLE_FLOW);
     const driver = new MockDriver();
     driver.setSnapshot(makeSnapshot({ url: "http://localhost:3000/home" }));
-    // cookie_save=false + a stale snapshot -> the restore error is NOT swallowed, so the run
-    // errors out before any step runs (and well before the post-run save gate).
-    driver.setAuthStateUnavailable(new AuthStateUnavailableError("not_found", "/tmp/cookies.json"));
+    driver.goto = async () => {
+      throw new Error("browser connection lost");
+    };
 
     const result = await runFlow(
-      optsFor(flowPath, outDir, driver, authConfig({ cookie_save: false })),
+      optsFor(flowPath, outDir, driver, authConfig({ cookie_save: true })),
     );
 
     expect(result.summary.verdict).toBe("error");

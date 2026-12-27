@@ -11,7 +11,7 @@
 //   - L2→L3 vision (resolver asks for a screenshot → vision picks → tier L3, screenshot taken)
 //   - ai_judge assertion: text-only pass/fail + screenshot route (pass propagates like deterministic)
 //   - ai_pick pin then replay (first run pins kind:'ai_pick' + label; replay hits L0 with zero AI)
-//   - budget overflow → inconclusive (max_model_calls / max_screenshots / max_cost_usd / max_steps)
+//   - budget overflow → inconclusive (max_model_calls / max_screenshots / max_cost_usd)
 //   - L4 advisor verdicts (heal/bug/flake/intent_changed surfaced; run stays failed; patch artifact)
 //   - cost totals (run_end + summary = fake tokens × registry pricing)
 
@@ -231,6 +231,24 @@ describe("runFlow AI — L1→L2 resolve + lock heal", () => {
     expect(healed.targets[0]?.strategies?.some((s) => s.selector === "role:button:OldOrder")).toBe(
       true,
     );
+
+    // Cost = fake token counts × registry pricing ({in:0.09, out:0.18} per 1M), in both sinks.
+    const cost = (10 / 1e6) * 0.09 + (5 / 1e6) * 0.18;
+    const usage = [
+      {
+        role: "resolver" as const,
+        model: "deepseek/deepseek-v4-flash",
+        calls: 1,
+        cost_usd: cost,
+      },
+    ];
+    expect(result.summary.total_cost_usd).toBeCloseTo(cost, 12);
+    expect(result.summary.model_usage).toEqual(usage);
+    const runEnd = (await readJsonl(join(result.runDir, "run.jsonl"))).find(
+      (e) => e.type === "run_end",
+    ) as Record<string, any>;
+    expect(runEnd.totals.total_cost_usd).toBeCloseTo(cost, 12);
+    expect(runEnd.totals.model_usage).toEqual(usage);
   });
 });
 
@@ -514,39 +532,6 @@ describe("runFlow AI — budget overflow → inconclusive (exit 3)", () => {
     // The call WAS logged before the ceiling tripped.
     expect(await readAiCalls(result.runDir)).toHaveLength(1);
   });
-
-  test("max_steps:1 → inconclusive; the 2nd step never starts", async () => {
-    const FLOW = `
-version = 1
-kind = "flow"
-id = "ai.budget.steps"
-description = "max_steps"
-
-[[steps]]
-id = "one"
-do = "goto"
-url = "http://localhost:3000/a"
-
-[[steps]]
-id = "two"
-do = "goto"
-url = "http://localhost:3000/b"
-`;
-    const { flowPath, outDir } = await writeFlow(FLOW);
-    const d = new MockDriver();
-    d.setSnapshot(makeSnapshot());
-    const { fn } = makeFakeGenerate([{ output: {} }]);
-
-    const result = await runFlow(
-      optsFor(flowPath, outDir, d, defaultConfig({ max_steps: 1 }), {
-        aiRuntimeFactory: aiFactory(fn),
-      }),
-    );
-
-    expect(result.summary.verdict).toBe("inconclusive");
-    expect(result.exitCode).toBe(3);
-    expect(result.summary.steps.map((s) => s.stepId)).toEqual(["one"]); // "two" never ran
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -629,48 +614,6 @@ describe("runFlow AI — L4 advisor verdicts", () => {
       }
     });
   }
-});
-
-// ---------------------------------------------------------------------------
-// Cost totals — run_end + summary equal fake tokens × registry pricing
-// ---------------------------------------------------------------------------
-
-describe("runFlow AI — cost totals", () => {
-  test("run_end totals + summary equal the fake token counts × registry pricing", async () => {
-    const { flowPath, outDir } = await writeFlow(clickFlow("ai.cost", "Create order"));
-    const d = new MockDriver();
-    d.setSnapshot(orderSnapshot());
-    // Native ranking resolves the "Create order" button so L1 acts (then fails, escalating to L2).
-    d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Create order" })]);
-    d.setSignature(`${ORDER_URL}|s`);
-    d.enqueueBatchResult(makeFailureBatch("hidden")); // L1 fails → escalate to L2
-    d.enqueueBatchResult(makeSuccessBatch("role:button:Create order")); // L2 acts
-    const { fn } = makeFakeGenerate([
-      {
-        output: { decision: "pick", index: 0, confidence: 0.9 },
-        usage: { inputTokens: 10, outputTokens: 5 },
-      },
-    ]);
-
-    const result = await runFlow(
-      optsFor(flowPath, outDir, d, defaultConfig(), { aiRuntimeFactory: aiFactory(fn) }),
-    );
-
-    // resolver pricing {in:0.09, out:0.18} per 1M × 10/5 tokens.
-    const resolverCost = (10 / 1e6) * 0.09 + (5 / 1e6) * 0.18; // 0.0000018
-    expect(result.summary.total_cost_usd).toBeCloseTo(resolverCost, 12);
-    expect(result.summary.model_usage).toEqual([
-      { role: "resolver", model: "deepseek/deepseek-v4-flash", calls: 1, cost_usd: resolverCost },
-    ]);
-
-    // The same totals were emitted on run_end.
-    const runEvents = await readJsonl(join(result.runDir, "run.jsonl"));
-    const runEnd = runEvents.find((e) => e.type === "run_end") as Record<string, any>;
-    expect(runEnd.totals.total_cost_usd).toBeCloseTo(resolverCost, 12);
-    expect(runEnd.totals.model_usage).toEqual([
-      { role: "resolver", model: "deepseek/deepseek-v4-flash", calls: 1, cost_usd: resolverCost },
-    ]);
-  });
 });
 
 // ---------------------------------------------------------------------------

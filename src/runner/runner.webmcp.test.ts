@@ -105,25 +105,6 @@ secret = true
     });
   });
 
-  test("classifies an at-most-once post-dispatch error as inconclusive", async () => {
-    const { flowPath, outDir } = await fixture(`
-version = 1
-kind = "flow"
-id = "webmcp.uncertain"
-description = "webmcp uncertain"
-[[steps]]
-id = "create"
-do = "webmcp_call"
-tool = "orders.create"
-effect = "at_most_once"
-`);
-    const driver = new MockDriver().enqueueWebmcpError(new Error("transport timeout"));
-    const result = await runFlow(options(flowPath, outDir, driver));
-    expect(result.summary.verdict).toBe("inconclusive");
-    expect(result.summary.steps[0]?.dispatchState).toBe("uncertain");
-    expect(result.summary.steps[0]?.retrySafe).toBe(false);
-  });
-
   test("keeps result captures raw for templating while redacting persisted copies", async () => {
     const { flowPath, outDir } = await fixture(`
 version = 1

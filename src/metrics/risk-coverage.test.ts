@@ -18,16 +18,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "..", "..");
 
 describe("risk-coverage", () => {
-  test("the matrix is non-empty and every entry has a description + riskId", () => {
-    expect(RISK_COVERAGE.length).toBeGreaterThan(0);
-    for (const e of RISK_COVERAGE) {
-      expect(e.riskId).toBeTruthy();
-      expect(e.description).toBeTruthy();
-    }
-  });
-
   test("riskIds are unique", () => {
     const ids = RISK_COVERAGE.map((e) => e.riskId);
+    expect(ids.length).toBeGreaterThan(0);
     expect(new Set(ids).size).toBe(ids.length);
   });
 

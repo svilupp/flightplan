@@ -160,108 +160,47 @@ function aiFactory(fn: GenerateFn): AiRuntimeFactory {
 
 describe("runFlow P5 — redaction", () => {
   const SECRET = "hunter2-SECRET-TOKEN-XYZ";
-  const SECRET_FLOW = `
+  for (const [verb, role] of [
+    ["fill", "textbox"],
+    ["select", "combobox"], // B7: secrets were once gathered from fills only
+  ] as const) {
+    test(`a secret ${verb} value never leaks into run.jsonl / trace.jsonl / summary.json`, async () => {
+      const { flowPath, outDir } = await writeFlow(`
 version = 1
 kind = "flow"
 id = "p5.secret"
 description = "secret redaction"
 
 [inputs]
-password = "${SECRET}"
+private = "${SECRET}"
 
 [[steps]]
-id = "open"
-do = "goto"
-url = "http://localhost:3000/login"
-
-[[steps]]
-id = "enter_pw"
-do = "fill"
-target = ["text:Password", "type the password"]
-value = "\${inputs.password}"
+id = "enter"
+do = "${verb}"
+target = ["text:Private", "the private field"]
+value = "\${inputs.private}"
 secret = true
-`;
+`);
+      const driver = new MockDriver();
+      driver.setSnapshot(
+        makeSnapshot({
+          interactiveElements: [makeInteractiveElement({ ref: "e1", role, name: "Private" })],
+        }),
+      );
+      driver.setBatchResult(makeSuccessBatch(`role:${role}:Private`, verb));
 
-  function loginSnapshot() {
-    return makeSnapshot({
-      url: "http://localhost:3000/login",
-      text: "Password",
-      interactiveElements: [
-        makeInteractiveElement({ ref: "e1", role: "textbox", name: "Password" }),
-      ],
+      const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
+      expect(result.summary.verdict).toBe("passed");
+      // The browser still receives the real value.
+      expect(JSON.stringify(driver.callsTo("batch"))).toContain(SECRET);
+
+      // run_start.inputs masks the secret-backing input wholesale.
+      const runEvents = await readJsonl(join(result.runDir, "run.jsonl"));
+      const runStart = runEvents.find((e) => e.type === "run_start") as Record<string, any>;
+      expect(runStart.inputs.private).toBe(REDACTED);
+      expect(await readAllRunFiles(result.runDir)).not.toContain(SECRET);
     });
   }
-
-  test("a secret:true fill value never leaks into run.jsonl / trace.jsonl / summary.json", async () => {
-    const { flowPath, outDir } = await writeFlow(SECRET_FLOW);
-    const driver = new MockDriver();
-    driver.setSnapshot(loginSnapshot());
-    driver.setBatchResult(makeSuccessBatch("role:textbox:Password", "fill"));
-
-    const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-    expect(result.summary.verdict).toBe("passed");
-
-    // run_start.inputs masks the secret-backing input wholesale.
-    const runEvents = await readJsonl(join(result.runDir, "run.jsonl"));
-    const runStart = runEvents.find((e) => e.type === "run_start") as Record<string, any>;
-    expect(runStart.inputs.password).toBe(REDACTED);
-
-    // The raw secret appears in NO artifact file.
-    const all = await readAllRunFiles(result.runDir);
-    expect(all).not.toContain(SECRET);
-  });
-
-  test("a secret:true SELECT value never leaks into artifacts (B7 — not only fills)", async () => {
-    // Before the B7 fix `gatherSecretValues` scanned only `fill` steps, so a secret value used in a
-    // `select` reached run.jsonl / trace.jsonl / summary.json in cleartext. This asserts the leak
-    // is closed for a select exactly as it is for a fill.
-    const SELECT_SECRET = "SECRET-PLAN-TOKEN-9Z";
-    const SELECT_FLOW = `
-version = 1
-kind = "flow"
-id = "p5.selectsecret"
-description = "secret select redaction"
-
-[inputs]
-plan = "${SELECT_SECRET}"
-
-[[steps]]
-id = "open"
-do = "goto"
-url = "http://localhost:3000/plan"
-
-[[steps]]
-id = "choose_plan"
-do = "select"
-target = ["text:Plan", "the plan dropdown"]
-value = "\${inputs.plan}"
-secret = true
-`;
-    const { flowPath, outDir } = await writeFlow(SELECT_FLOW);
-    const driver = new MockDriver();
-    driver.setSnapshot(
-      makeSnapshot({
-        url: "http://localhost:3000/plan",
-        text: "Plan",
-        interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "combobox", name: "Plan" }),
-        ],
-      }),
-    );
-    driver.setBatchResult(makeSuccessBatch("role:combobox:Plan", "select"));
-
-    const result = await runFlow(optsFor(flowPath, outDir, driver, defaultConfig()));
-    expect(result.summary.verdict).toBe("passed");
-
-    // run_start.inputs masks the secret-backing input wholesale.
-    const runEvents = await readJsonl(join(result.runDir, "run.jsonl"));
-    const runStart = runEvents.find((e) => e.type === "run_start") as Record<string, any>;
-    expect(runStart.inputs.plan).toBe(REDACTED);
-
-    // The raw secret appears in NO artifact file (this failed before the fix).
-    const all = await readAllRunFiles(result.runDir);
-    expect(all).not.toContain(SELECT_SECRET);
-  });
 
   test("an assertion's observed/expected value never leaks a secret into run.jsonl / summary.json / telemetry", async () => {
     // The deterministic evaluators echo the configured `expected` AND the live observed DOM value
@@ -358,64 +297,6 @@ text = "\${inputs.password}"
     expect(all).not.toContain(SECRET);
   });
 
-  test("ai.jsonl is redacted: a secret echoed in the model response never reaches the log", async () => {
-    const TOKEN = "SECRET-API-TOKEN-7777";
-    const FLOW = `
-version = 1
-kind = "flow"
-id = "p5.aisecret"
-description = "ai secret redaction"
-
-[inputs]
-token = "${TOKEN}"
-
-[[steps]]
-id = "fill_token"
-do = "fill"
-target = ["text:Token", "the token field"]
-value = "\${inputs.token}"
-secret = true
-
-[[steps]]
-id = "act"
-do = "click"
-target = ["text:Create order", "create the order"]
-`;
-    const { flowPath, outDir } = await writeFlow(FLOW);
-    const driver = new MockDriver();
-    driver.setSnapshot(
-      makeSnapshot({
-        url: "http://localhost:3000/order",
-        interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "textbox", name: "Token" }),
-          makeInteractiveElement({ ref: "e2", role: "button", name: "Create order" }),
-        ],
-      }),
-    );
-    driver.enqueueBatchResult(makeSuccessBatch("role:textbox:Token", "fill")); // fill_token L1
-    driver.enqueueBatchResult(makeFailureBatch("hidden")); // act L1 → escalate
-    driver.enqueueBatchResult(makeSuccessBatch("role:button:Create order")); // act L2 acts
-
-    // The resolver echoes the secret in `reason` — the redactor must mask it before ai.jsonl.
-    const { fn } = makeFakeGenerate([
-      { output: { decision: "pick", index: 0, confidence: 0.9, reason: `used ${TOKEN} here` } },
-    ]);
-
-    const result = await runFlow(
-      optsFor(flowPath, outDir, driver, defaultConfig(), { aiRuntimeFactory: aiFactory(fn) }),
-    );
-
-    const aiCalls = await readAiCalls(result.runDir);
-    const resolver = aiCalls.find((e) => e.role === "resolver");
-    expect(resolver).toBeDefined();
-    // The redactor is wired into the runtime → the event carries redacted prompt/response…
-    expect(typeof resolver!.redactedResponse).toBe("string");
-    expect(resolver!.redactedResponse as string).toContain(REDACTED);
-    // …and the raw secret appears NOWHERE in any artifact.
-    const all = await readAllRunFiles(result.runDir);
-    expect(all).not.toContain(TOKEN);
-  });
-
   test("an AI-emitted note echoing a secret is REDACTED before it reaches the lock + ai.jsonl (DESIGN §4)", async () => {
     const TOKEN = "SECRET-NOTE-TOKEN-4242";
     const FLOW = `
@@ -489,7 +370,9 @@ target = ["text:Create order", "create the order"]
     expect(act?.memory?.note).not.toContain(TOKEN);
     expect(act?.memory?.note).toContain(REDACTED);
 
-    // ai.jsonl's redacted response also masks the note-echoed secret; the raw secret is nowhere.
+    // ai.jsonl logs the response with the echoed secret masked; the raw secret is nowhere.
+    const resolver = (await readAiCalls(result.runDir)).find((e) => e.role === "resolver");
+    expect(resolver?.redactedResponse).toContain(REDACTED);
     const all = await readAllRunFiles(result.runDir);
     expect(all).not.toContain(TOKEN);
   });
@@ -721,110 +604,49 @@ target = ["text:Primary", "the Primary button"]
     expect(result.summary.screenshot_paths).toEqual([]);
   });
 
-  test("redact_media: a secret-adjacent step's screenshot is skipped (fail-closed)", async () => {
-    const FLOW = `
-version = 1
-kind = "flow"
-id = "p5.redactmedia"
-description = "redact media"
-
-[inputs]
-pw = "MEDIA-SECRET-9"
-
-[[steps]]
-id = "fill_pw"
-do = "fill"
-target = ["text:Password", "the password field"]
-value = "\${inputs.pw}"
-secret = true
-
-[[steps]]
-id = "go"
-do = "goto"
-url = "http://localhost:3000/next"
-`;
-    const { flowPath, outDir } = await writeFlow(FLOW);
+  test("redact_media skips the frame of every secret step, whatever its verb (fail-closed)", async () => {
+    const secretSteps = [
+      'do = "fill"\ntarget = "text:Field"\nvalue = "MEDIA-SECRET-9"',
+      'do = "select"\ntarget = "text:Field"\nvalue = "MEDIA-SECRET-9"',
+      'do = "goto"\nurl = "http://localhost:3000/secret"',
+      'do = "emit"\nchannel = "ws"\npayload = "MEDIA-SECRET-9"',
+      'do = "eval"\nscript = "return true"',
+      'do = "evaluate"\nexpression = "true"\neffect = "observe"',
+      'do = "webmcp_call"\ntool = "orders.lookup"',
+    ].map((step, i) => `[[steps]]\nid = "secret_${i}"\n${step}\nsecret = true\n`);
+    const { flowPath, outDir } = await writeFlow(
+      `version = 1\nkind = "flow"\nid = "p5.redactmedia"\ndescription = "redact media"\n` +
+        `${secretSteps.join("")}[[steps]]\nid = "public"\ndo = "goto"\nurl = "http://localhost:3000/next"\n`,
+    );
     const driver = new MockDriver();
     driver.setSnapshot(
       makeSnapshot({
-        url: "http://localhost:3000/login",
         interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "textbox", name: "Password" }),
+          makeInteractiveElement({ ref: "e1", role: "textbox", name: "Field" }),
         ],
       }),
     );
-    driver.setBatchResult(makeSuccessBatch("role:textbox:Password", "fill"));
+    driver.setBatchResult(makeSuccessBatch("role:textbox:Field", "fill"));
+    driver.setEvaluateResult(true);
+    driver.setEmitResult({ delivered: true, socketUrl: "ws://x", realm: "main", candidates: [] });
+    driver.setWebmcpResult({
+      ok: true,
+      phase: "invoke",
+      dispatchState: "dispatched",
+      retrySafe: false,
+      tool: { name: "orders.lookup", annotations: { readOnlyHint: true } },
+      result: {},
+    });
     driver.setVideoPath("/fake/v.webm");
 
-    // record on + redact_media on (default) → the secret fill's frame is NOT persisted.
-    const cfg = configWith({ browser: { record: true } });
+    const cfg = configWith({ browser: { record: true } }); // redact_media is on by default
     const result = await runFlow(optsFor(flowPath, outDir, driver, cfg));
 
     expect(result.summary.verdict).toBe("passed");
+    expect(result.summary.steps).toHaveLength(secretSteps.length + 1);
     const savedPaths = driver.callsTo("saveScreenshot").map((c) => String(c.args[0]));
-    // The secret step's frame was skipped; the non-secret step's was persisted.
-    expect(savedPaths.some((p) => p.includes("fill_pw"))).toBe(false);
-    expect(savedPaths.some((p) => p.includes("go"))).toBe(true);
-    expect(result.summary.screenshot_paths.length).toBe(1);
-  });
-
-  test("redact_media: secret SELECT and GOTO frames are ALSO skipped, not only fills (B7 gap)", async () => {
-    // `secret = true` is valid on select + goto too (schema), and their frames could render the
-    // secret value/url on screen. Before the B7 media fix `maybePersistScreenshot` fail-closed ONLY
-    // on `fill`, leaking secret select/goto frames to disk. Now ALL secret-capable verbs suppress
-    // the frame; a NON-secret step still persists.
-    const FLOW = `
-version = 1
-kind = "flow"
-id = "p5.redactmedia2"
-description = "redact media select/goto"
-
-[inputs]
-plan = "PLAN-SECRET-42"
-
-[[steps]]
-id = "pick_plan"
-do = "select"
-target = ["text:Plan", "the plan dropdown"]
-value = "\${inputs.plan}"
-secret = true
-
-[[steps]]
-id = "go_secret"
-do = "goto"
-url = "http://localhost:3000/secret"
-secret = true
-
-[[steps]]
-id = "go_public"
-do = "goto"
-url = "http://localhost:3000/public"
-`;
-    const { flowPath, outDir } = await writeFlow(FLOW);
-    const driver = new MockDriver();
-    driver.setSnapshot(
-      makeSnapshot({
-        url: "http://localhost:3000/plans",
-        interactiveElements: [
-          makeInteractiveElement({ ref: "e1", role: "combobox", name: "Plan" }),
-        ],
-      }),
-    );
-    driver.setBatchResult(makeSuccessBatch("role:combobox:Plan", "select"));
-    driver.setVideoPath("/fake/v.webm");
-
-    // record on + redact_media on (default) → secret select + secret goto frames NOT persisted.
-    const cfg = configWith({ browser: { record: true } });
-    const result = await runFlow(optsFor(flowPath, outDir, driver, cfg));
-
-    expect(result.summary.verdict).toBe("passed");
-    const savedPaths = driver.callsTo("saveScreenshot").map((c) => String(c.args[0]));
-    // Both secret-adjacent frames were skipped — this is the B7 gap (select + goto, not just fill).
-    expect(savedPaths.some((p) => p.includes("pick_plan"))).toBe(false);
-    expect(savedPaths.some((p) => p.includes("go_secret"))).toBe(false);
-    // The non-secret goto's frame WAS persisted.
-    expect(savedPaths.some((p) => p.includes("go_public"))).toBe(true);
-    expect(result.summary.screenshot_paths.length).toBe(1);
+    expect(savedPaths).toEqual([expect.stringMatching(/-public\.png$/)]);
+    expect(result.summary.screenshot_paths).toHaveLength(1);
   });
 });
 
