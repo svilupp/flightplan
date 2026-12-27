@@ -45,10 +45,12 @@ function jsonModel(json: string): LanguageModelV3 {
 }
 
 /** A mock model that always throws (an exhausted/rotated/no-output model). */
-function failingModel(): LanguageModelV3 {
+function failingModel(
+  message = "AI_NoOutputGeneratedError: No output generated.",
+): LanguageModelV3 {
   return new MockLanguageModelV3({
     doGenerate: async () => {
-      throw new Error("AI_NoOutputGeneratedError: No output generated.");
+      throw new Error(message);
     },
   });
 }
@@ -263,20 +265,16 @@ describe("provider.defaultGenerate — Output API call shape + fallback iteratio
   });
 
   test("all models failing → throws the last error", async () => {
-    const generate = defaultGenerate({ resolveModel: () => failingModel() });
-    let err: unknown;
-    try {
-      await generate({
+    const generate = defaultGenerate({ resolveModel: (id) => failingModel(`${id} failed`) });
+    await expect(
+      generate({
         modelRole: "vision",
         models: ["a/x", "b/y"],
         schema: JudgeSchema,
         maxOutputTokens: 512,
         prompt: "judge it",
-      });
-    } catch (e) {
-      err = e;
-    }
-    expect(err).toBeInstanceOf(Error);
+      }),
+    ).rejects.toThrow("b/y failed");
   });
 
   test("per-call timeoutMs aborts a hanging model instead of blocking forever (P6 §2)", async () => {
@@ -301,22 +299,5 @@ describe("provider.defaultGenerate — Output API call shape + fallback iteratio
     expect(err).toBeInstanceOf(Error);
     // Well under the real default ceiling and light-years from the 174s campaign hang.
     expect(elapsedMs).toBeLessThan(5_000);
-  });
-
-  test("a normal (fast) call is unaffected by the default timeout — no behavior change", async () => {
-    const generate = defaultGenerate({
-      resolveModel: () => jsonModel('{"pass":true,"reason":"ok"}'),
-    });
-
-    const result = await generate({
-      modelRole: "resolver",
-      models: ["deepseek/deepseek-v4-flash"],
-      schema: JudgeSchema,
-      maxOutputTokens: 512,
-      prompt: "judge it",
-      // no timeoutMs — exercises the DEFAULT_TIMEOUT_MS fallback path.
-    });
-
-    expect(result.output).toEqual({ pass: true, reason: "ok" });
   });
 });

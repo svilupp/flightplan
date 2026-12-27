@@ -81,22 +81,6 @@ function prior(): StepExecution {
 }
 
 describe("resolveL2 — chooser chain", () => {
-  test("a JEV-pick chooser acts via actOnPick (tier L2)", async () => {
-    const d = new MockDriver();
-    d.setSnapshot(
-      makeSnapshot({
-        interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Go" })],
-      }),
-    );
-    d.setResolveAll([makeRankedCandidate({ role: "button", name: "Go" })]);
-    d.setBatchResult(makeSuccessBatch("ref:e1"));
-    const jev = scriptedChooser("jev", [{ kind: "pick", index: 0, confidence: 0.95 }]);
-
-    const exec = await resolveL2([jev], clickStep(), prior(), ctxFor(d));
-    expect(exec.ok).toBe(true);
-    expect(exec.tier).toBe("L2");
-  });
-
   test("JEV-abstain falls through to the LLM chooser in the SAME invocation", async () => {
     const d = new MockDriver();
     d.setSnapshot(
@@ -128,20 +112,6 @@ describe("resolveL2 — chooser chain", () => {
     expect(exec.escalate).toBe(true);
   });
 
-  test('escalateTo: "vision" still surfaces as an escalating L2 result (orchestrator routes to L3)', async () => {
-    const d = new MockDriver();
-    d.setSnapshot(makeSnapshot({ interactiveElements: [] }));
-    d.setResolveAll([makeRankedCandidate({ role: "button", name: "Go" })]);
-    const llm = scriptedChooser("llm", [
-      { kind: "abstain", reason: "llm: screenshot_needed", escalateTo: "vision" },
-    ]);
-
-    const exec = await resolveL2([llm], clickStep(), prior(), ctxFor(d));
-    expect(exec.ok).toBe(false);
-    expect(exec.escalate).toBe(true);
-    expect(exec.tier).toBe("L2");
-  });
-
   test('escalateTo: "vision" short-circuits the chain — a later chooser is NEVER consulted (D3)', async () => {
     const d = new MockDriver();
     d.setSnapshot(makeSnapshot({ interactiveElements: [] }));
@@ -161,6 +131,7 @@ describe("resolveL2 — chooser chain", () => {
     const exec = await resolveL2([llm, heuristic], clickStep(), prior(), ctxFor(d));
     expect(exec.ok).toBe(false);
     expect(exec.escalate).toBe(true);
+    expect(exec.tier).toBe("L2");
     expect(heuristicCalls).toBe(0); // the heuristic must never be consulted after screenshot_needed
   });
 
@@ -179,6 +150,7 @@ describe("resolveL2 — chooser chain", () => {
 
     const exec = await resolveL2([jev], clickStep(), prior(), ctxFor(d));
     expect(exec.ok).toBe(true);
+    expect(exec.tier).toBe("L2");
     expect(exec.note).toBeUndefined(); // JEV never emits a note
   });
 });

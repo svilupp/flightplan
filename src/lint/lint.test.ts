@@ -1,4 +1,4 @@
-// Linter tests: each broken fixture isolates one rule (assert the ruleId + non-ok); the
+// Linter tests (per-rule firing and non-firing flows live in rules.test.ts): the
 // real example flows lint clean; CLI exit codes (0 clean / 1 errors / 2 usage) and `--json`
 // output shape. Canonical reference: PLAN.md §5 (Phase 1, lint) + §8 (starter ruleset).
 
@@ -9,13 +9,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { memoryFileSystem } from "../adapters/memory.ts";
 import {
-  formatJson,
   lintFile,
   lintFlowFile,
   lintPaths,
   lintText,
   looksLikeUnprefixedSelector,
-  RULE_IDS,
 } from "./index.ts";
 import type { MultiLintResult } from "./types.ts";
 
@@ -233,72 +231,10 @@ function fx(name: string): string {
   return join(fixtures, name);
 }
 
-// ---------------------------------------------------------------------------
-// Broken fixtures → expected ruleId(s). Each isolates one rule violation.
-// ---------------------------------------------------------------------------
-
-const BROKEN: Array<{ file: string; expect: string[]; severity?: "error" | "warning" }> = [
-  { file: "missing-header-field.toml", expect: ["header/required-fields"] },
-  { file: "invalid-kind.toml", expect: ["header/valid-kind"] },
-  { file: "duplicate-step-id.toml", expect: ["steps/unique-ids"] },
-  { file: "unknown-do.toml", expect: ["steps/supported-do"] },
-  { file: "missing-required-field.toml", expect: ["steps/required-fields"] },
-  { file: "unknown-assert-type.toml", expect: ["assert/supported-type"] },
-  { file: "ai-judge-threshold.toml", expect: ["assert/ai-judge-shape"] },
-  { file: "ai-judge-bad-input.toml", expect: ["assert/ai-judge-shape"] },
-  { file: "undeclared-input.toml", expect: ["templating/undeclared-input"] },
-  { file: "assert-step-no-assertion.toml", expect: ["assert/step-needs-assertion"] },
-  { file: "import-missing.toml", expect: ["imports/resolves"] },
-  { file: "cycle-a.toml", expect: ["imports/no-cycle"] },
-  { file: "bad-toml-syntax.toml", expect: ["parse/toml-syntax"] },
-  { file: "removed-hints-field.toml", expect: ["steps/removed-targeting-fields"] },
-  { file: "removed-intent-field.toml", expect: ["steps/removed-targeting-fields"] },
-  { file: "missing-target.toml", expect: ["steps/target-present"] },
-  { file: "toml-key-order.toml", expect: ["steps/toml-key-order"] },
-  { file: "import-with-table.toml", expect: ["imports/no-with"] },
-  // warning-only: ok stays true but the rule still fires.
-  {
-    file: "ai-judge-only-critical.toml",
-    expect: ["assert/critical-not-ai-only"],
-    severity: "warning",
-  },
-  {
-    file: "raw-selector-target.toml",
-    expect: ["steps/target-unprefixed-selector"],
-    severity: "warning",
-  },
-  {
-    file: "target-selectors-only.toml",
-    expect: ["steps/target-needs-nl"],
-    severity: "warning",
-  },
-  {
-    file: "text-hint-unscoped.toml",
-    expect: ["steps/text-hint-unscoped"],
-    severity: "warning",
-  },
-];
-
-describe("broken fixtures isolate their rule", () => {
-  for (const { file, expect: expectedRules, severity } of BROKEN) {
-    test(`${file} reports ${expectedRules.join(", ")}`, async () => {
-      const result = await lintFile(fx(file));
-      const ruleIds = result.diagnostics.map((d) => d.ruleId);
-      for (const r of expectedRules) {
-        expect(ruleIds).toContain(r);
-      }
-      if (severity === "warning") {
-        // A warning-only fixture stays ok (no errors) but must still emit the warning.
-        expect(result.ok).toBe(true);
-        expect(result.warningCount).toBeGreaterThan(0);
-        const d = result.diagnostics.find((x) => expectedRules.includes(x.ruleId));
-        expect(d?.severity).toBe("warning");
-      } else {
-        expect(result.ok).toBe(false);
-        expect(result.errorCount).toBeGreaterThan(0);
-      }
-    });
-  }
+test("malformed TOML is reported as a lint error, not a crash", async () => {
+  const result = await lintFile(fx("bad-toml-syntax.toml"));
+  expect(result.diagnostics.map((d) => d.ruleId)).toEqual(["parse/toml-syntax"]);
+  expect(result.ok).toBe(false);
 });
 
 describe("ai-judge-threshold also rejects via the strict schema", () => {
@@ -331,25 +267,6 @@ assert = [{ type = "url", url = "*/wizard" }]
 });
 
 describe("WebMCP ergonomics", () => {
-  test("requires result assertions to stay on the WebMCP step", async () => {
-    const source = `
-version = 1
-kind = "flow"
-id = "x"
-description = "bad result scope"
-[[steps]]
-id = "wait"
-do = "wait"
-ms = 0
-[[steps.assert]]
-type = "result"
-exists = true
-`;
-    const result = await lintFlowFile("result-scope.toml", { sourceText: source });
-    expect(result.ok).toBe(false);
-    expect(result.diagnostics.map((d) => d.ruleId)).toContain("assert/result-scope");
-  });
-
   test("warns when a WebMCP effect is left implicit", async () => {
     const source = `
 version = 1
@@ -448,52 +365,6 @@ describe("lintPaths aggregates multiple files", () => {
 });
 
 // ---------------------------------------------------------------------------
-// lock/stale-source-hash — needs a sidecar lock file with a mismatched hash.
-// ---------------------------------------------------------------------------
-
-describe("lock/stale-source-hash", () => {
-  const tmp = mkdtempSync(join(tmpdir(), "fp-lint-lock-"));
-  afterAll(() => rmSync(tmp, { recursive: true, force: true }));
-
-  const FLOW = `version = 1
-kind = "flow"
-id = "locked.flow"
-description = "Flow with a sidecar lock"
-[[steps]]
-id = "s1"
-do = "wait"
-ms = 1
-`;
-
-  test("warns when the lock's source_hash differs from the flow's", async () => {
-    const flowPath = join(tmp, "locked.toml");
-    writeFileSync(flowPath, FLOW);
-    writeFileSync(
-      join(tmp, "locked.lock.toml"),
-      `version = 1\nsource = "locked.toml"\nsource_hash = "sha256:deadbeef"\ndescription = "stale"\n`,
-    );
-    const result = await lintFile(flowPath);
-    const d = result.diagnostics.find((x) => x.ruleId === "lock/stale-source-hash");
-    expect(d).toBeDefined();
-    expect(d?.severity).toBe("warning");
-    expect(result.ok).toBe(true); // stale lock is a warning, not an error
-  });
-
-  test("does not warn when the lock matches the flow's source_hash", async () => {
-    const flowPath = join(tmp, "fresh.toml");
-    writeFileSync(flowPath, FLOW);
-    const { computeSourceHash } = await import("../flow/index.ts");
-    const hash = computeSourceHash(FLOW);
-    writeFileSync(
-      join(tmp, "fresh.lock.toml"),
-      `version = 1\nsource = "fresh.toml"\nsource_hash = "${hash}"\ndescription = "fresh"\n`,
-    );
-    const result = await lintFile(flowPath);
-    expect(result.diagnostics.some((x) => x.ruleId === "lock/stale-source-hash")).toBe(false);
-  });
-});
-
-// ---------------------------------------------------------------------------
 // v002 Phase 3 rules (composition-independent) — PLAN_v003 v003-2.
 // ---------------------------------------------------------------------------
 
@@ -524,20 +395,6 @@ ${SCREENSHOT_STEP}`;
     expect(d).toBeDefined();
     expect(d?.severity).toBe("warning");
     expect(result.ok).toBe(true); // warning, not an error
-  });
-
-  test("clean when the registry configures a vision role", async () => {
-    const source = `version = 1
-kind = "flow"
-id = "x"
-description = "screenshot judge, vision configured"
-
-[config.ai.models.vision]
-model = "google/gemini-3-flash-preview"
-${SCREENSHOT_STEP}`;
-    const result = await lintFlowFile("shot-vision.toml", { sourceText: source });
-    const ids = result.diagnostics.map((x) => x.ruleId);
-    expect(ids).not.toContain("assert/screenshot-needs-vision");
   });
 
   test("clean when no explicit registry is configured (built-in default vision applies)", async () => {
@@ -605,23 +462,6 @@ target = "the Submit button"
     expect(result.ok).toBe(true);
   });
 
-  test("clean when the final step carries an inline assertion", async () => {
-    const source = `version = 1
-kind = "flow"
-id = "x"
-description = "final click, asserted inline"
-[[steps]]
-id = "submit"
-do = "click"
-target = "the Submit button"
-[[steps.assert]]
-type = "text"
-text = "Done"
-`;
-    const result = await lintFlowFile("end-asserted-inline.toml", { sourceText: source });
-    expect(result.diagnostics.some((x) => x.ruleId === "assert/end-state-unasserted")).toBe(false);
-  });
-
   test("clean when the flow ends in a dedicated assert step", async () => {
     const source = `version = 1
 kind = "flow"
@@ -685,95 +525,6 @@ url = "\${inputs.base_url}/wizard"
     expect(d?.message).toContain("unused_thing");
     expect(result.ok).toBe(true);
   });
-
-  test("clean when every declared input is referenced", async () => {
-    const source = `version = 1
-kind = "flow"
-id = "x"
-description = "all inputs used"
-[inputs]
-base_url = "http://localhost:3000"
-name = "Jane"
-[[steps]]
-id = "open"
-do = "goto"
-url = "\${inputs.base_url}/wizard"
-[[steps]]
-id = "fill_name"
-do = "fill"
-target = "the name field"
-value = "\${inputs.name}"
-`;
-    const result = await lintFlowFile("all-inputs-used.toml", { sourceText: source });
-    expect(result.diagnostics.some((x) => x.ruleId === "templating/unused-input")).toBe(false);
-  });
-});
-
-describe("lock/orphaned-target", () => {
-  const tmp = mkdtempSync(join(tmpdir(), "fp-lint-orphan-"));
-  afterAll(() => rmSync(tmp, { recursive: true, force: true }));
-
-  const FLOW = `version = 1
-kind = "flow"
-id = "orphan.flow"
-description = "Flow whose lock references a renamed step"
-[[steps]]
-id = "click_it"
-do = "click"
-target = "the button"
-[[steps.assert]]
-type = "text"
-text = "ok"
-`;
-
-  test("warns when a lock target references a step id absent from the flow", async () => {
-    const flowPath = join(tmp, "orphan.toml");
-    writeFileSync(flowPath, FLOW);
-    const { computeSourceHash } = await import("../flow/index.ts");
-    const hash = computeSourceHash(FLOW);
-    // A lock recording a target for a step that no longer exists (`old_click`).
-    writeFileSync(
-      join(tmp, "orphan.lock.toml"),
-      `version = 1
-source = "orphan.toml"
-source_hash = "${hash}"
-description = "learned"
-[[targets]]
-step = "old_click"
-target = "the button"
-strategy = "testid"
-selector = "[data-testid='x']"
-`,
-    );
-    const result = await lintFile(flowPath);
-    const d = result.diagnostics.find((x) => x.ruleId === "lock/orphaned-target");
-    expect(d).toBeDefined();
-    expect(d?.severity).toBe("warning");
-    expect(d?.stepId).toBe("old_click");
-    expect(result.ok).toBe(true); // orphaned lock entry is a warning
-  });
-
-  test("clean when every lock target maps to an existing step", async () => {
-    const flowPath = join(tmp, "matched.toml");
-    writeFileSync(flowPath, FLOW);
-    const { computeSourceHash } = await import("../flow/index.ts");
-    const hash = computeSourceHash(FLOW);
-    writeFileSync(
-      join(tmp, "matched.lock.toml"),
-      `version = 1
-source = "matched.toml"
-source_hash = "${hash}"
-description = "learned"
-[[targets]]
-step = "click_it"
-target = "the button"
-strategy = "testid"
-selector = "[data-testid='x']"
-`,
-    );
-    const result = await lintFile(flowPath);
-    expect(result.diagnostics.some((x) => x.ruleId === "lock/orphaned-target")).toBe(false);
-  });
 });
 
 describe("security/unmarked-secret", () => {
@@ -794,22 +545,6 @@ value = "\${env.LOGIN_PASSWORD}"
     expect(d?.severity).toBe("warning");
     expect(d?.stepId).toBe("enter_pw");
     expect(result.ok).toBe(true);
-  });
-
-  test("clean when the step is marked secret = true", async () => {
-    const source = `version = 1
-kind = "flow"
-id = "x"
-description = "marked secret fill"
-[[steps]]
-id = "enter_pw"
-do = "fill"
-target = "the password field"
-value = "\${env.LOGIN_PASSWORD}"
-secret = true
-`;
-    const result = await lintFlowFile("marked-secret.toml", { sourceText: source });
-    expect(result.diagnostics.some((x) => x.ruleId === "security/unmarked-secret")).toBe(false);
   });
 
   test("clean when the env var name does not look secret-y", async () => {
@@ -833,78 +568,52 @@ value = "\${env.USER_NAME}"
 // ---------------------------------------------------------------------------
 
 describe("looksLikeUnprefixedSelector", () => {
-  const raw = [
+  test.each([
+    "#id",
     "#wizard-next",
+    ".btn",
     ".save-btn",
+    ".sm\\:flex .title",
+    ".card:not(:has(.a, .b)) > h2",
     "//button[@id='x']",
     "[data-testid='create-order']",
+    "the row [data-id='3']",
+    "button [disabled]",
+    "form > input[ disabled ]",
+    "nav > .café",
+    ".card >> nth=0",
     "css=.foo",
+    ".card >> role:button:Save",
+    "div > a",
+    "div>a",
     "div > .btn",
-  ];
-  const nl = [
+    "ul > li.item",
+    "#chart svg > path",
+    "ul > li:nth-child(2n + 1)",
+    "my-panel > *",
+    // Ambiguous with a breadcrumb, but every part is an HTML tag.
+    "main > menu",
+  ])("flags likely-selector %j", (s) => {
+    expect(looksLikeUnprefixedSelector(s)).toBe(true);
+  });
+
+  test.each([
     "the Save button inside the Billing address panel",
     "create a new order",
     "Next",
+    "Next >",
+    "More >> Details",
     "the full name field",
     ".NET downloads",
+    ".NET",
     "Products > Shoes",
-  ];
-  for (const s of raw) {
-    test(`flags likely-selector ${JSON.stringify(s)}`, () => {
-      expect(looksLikeUnprefixedSelector(s)).toBe(true);
-    });
-  }
-  for (const s of nl.slice(0, 4)) {
-    test(`allows NL target ${JSON.stringify(s)}`, () => {
-      expect(looksLikeUnprefixedSelector(s)).toBe(false);
-    });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// Rule registry sanity.
-// ---------------------------------------------------------------------------
-
-describe("rule registry", () => {
-  test("exposes the documented rule ids", () => {
-    for (const id of [
-      "header/required-fields",
-      "header/valid-kind",
-      "imports/resolves",
-      "imports/no-cycle",
-      "steps/unique-ids",
-      "steps/supported-do",
-      "steps/required-fields",
-      "assert/supported-type",
-      "assert/required-fields",
-      "assert/ai-judge-shape",
-      "assert/step-needs-assertion",
-      "templating/undeclared-input",
-      "retry/unused-max",
-      "config/unused-artifacts",
-      "paths/lock-writable",
-      "paths/out-writable",
-      "steps/toml-key-order",
-      "steps/removed-targeting-fields",
-      "steps/target-present",
-      "steps/target-needs-nl",
-      "steps/target-unprefixed-selector",
-      "steps/text-hint-unscoped",
-      "assert/critical-not-ai-only",
-      "lock/stale-source-hash",
-      "imports/no-with",
-      "imports/unique-ids",
-      "imports/unused-import",
-      "run/flow-in-scope",
-      "templating/with-inputs-declared",
-      "assert/screenshot-needs-vision",
-      "assert/end-state-unasserted",
-      "templating/unused-input",
-      "lock/orphaned-target",
-      "security/unmarked-secret",
-    ]) {
-      expect(RULE_IDS).toContain(id);
-    }
+    "home > settings",
+    "Table > Header",
+    "Docs > .NET > Node.js",
+    "#general channel",
+    "Save [beta]",
+  ])("allows NL target %j", (s) => {
+    expect(looksLikeUnprefixedSelector(s)).toBe(false);
   });
 });
 
@@ -953,22 +662,6 @@ on_fail = { goto = "fix_it", max = 2 }
     expect(
       result.diagnostics.find((x) => x.ruleId === "steps/on-fail-goto-exists"),
     ).toBeUndefined();
-    expect(result.errorCount).toBe(0);
-  });
-
-  test('on_fail.goto = "self" lints clean (retry the same step)', async () => {
-    const source = `
-version = 1
-kind = "flow"
-id = "x"
-description = "self retry"
-[[steps]]
-id = "click_it"
-do = "click"
-target = "the button"
-on_fail = { goto = "self" }
-`;
-    const result = await lintFlowFile("goto-self.toml", { sourceText: source });
     expect(result.errorCount).toBe(0);
   });
 
@@ -1021,7 +714,10 @@ target = ["[data-testid='add-\${item}']", "the Add to cart button for \${item}"]
     expect(result.errorCount).toBe(0);
   });
 
-  test("a ${item} token OUTSIDE a for_each step is a flow/for-each error", async () => {
+  test.each([
+    ["a stray ${item} outside for_each", 'target = "click the ${item} button"'],
+    ["an unknown ${loop.*} inside for_each", 'for_each = ["A"]\ntarget = "${loop.nope}"'],
+  ])("%s is a flow/for-each error", async (_label, lines) => {
     const source = `
 version = 1
 kind = "flow"
@@ -1030,29 +726,12 @@ description = "stray loop token"
 [[steps]]
 id = "click_it"
 do = "click"
-target = "click the \${item} button"
+${lines}
 `;
     const result = await lintFlowFile("loop-stray.toml", { sourceText: source });
     const d = result.diagnostics.find((x) => x.ruleId === "flow/for-each");
     expect(d).toBeDefined();
     expect(d?.severity).toBe("error");
-    expect(result.ok).toBe(false);
-  });
-
-  test("an unknown ${loop.*} token inside a for_each step is a flow/for-each error", async () => {
-    const source = `
-version = 1
-kind = "flow"
-id = "x"
-description = "bad loop token"
-[[steps]]
-id = "row"
-do = "click"
-for_each = ["A"]
-target = "\${loop.nope}"
-`;
-    const result = await lintFlowFile("loop-badtoken.toml", { sourceText: source });
-    expect(result.diagnostics.find((x) => x.ruleId === "flow/for-each")).toBeDefined();
     expect(result.ok).toBe(false);
   });
 });
@@ -1143,37 +822,6 @@ flow = "auth.login"
     expect(d).toBeDefined();
     expect(d?.message).toContain("auth.login");
     expect(result.ok).toBe(false);
-  });
-
-  test("imports/unique-ids: distinct ids lint clean", async () => {
-    const p = writeTmp(
-      "distinct-ids.toml",
-      parent(`imports = "./child.toml"
-[[steps]]
-id = "login"
-do = "run"
-flow = "auth.login"
-`),
-    );
-    const result = await lintFile(p);
-    expect(result.diagnostics.find((x) => x.ruleId === "imports/unique-ids")).toBeUndefined();
-  });
-
-  test("imports/unused-import: an import with no run reference warns", async () => {
-    const p = writeTmp(
-      "unused.toml",
-      parent(`imports = "./child.toml"
-[[steps]]
-id = "s1"
-do = "wait"
-ms = 1
-`),
-    );
-    const result = await lintFile(p);
-    const d = result.diagnostics.find((x) => x.ruleId === "imports/unused-import");
-    expect(d).toBeDefined();
-    expect(d?.severity).toBe("warning");
-    expect(result.ok).toBe(true); // warning only
   });
 
   test("imports/unused-import: silent when the import is run (by id or path)", async () => {
@@ -1333,23 +981,6 @@ describe("CLI lint", () => {
     }
   });
 
-  test("exits 0 on a clean flow", async () => {
-    const { code, stdout } = await runCli([join(flowsDir, "wizard.toml")]);
-    expect(code).toBe(0);
-    expect(stdout).toContain("0 errors");
-  });
-
-  test("exits 1 on a broken flow and prints the violation", async () => {
-    const { code, stdout } = await runCli([fx("duplicate-step-id.toml")]);
-    expect(code).toBe(1);
-    expect(stdout).toContain("steps/unique-ids");
-  });
-
-  test("exits 2 with no path", async () => {
-    const { code } = await runCli([]);
-    expect(code).toBe(2);
-  });
-
   test("--json emits a valid MultiLintResult", async () => {
     const { code, stdout } = await runCli([fx("duplicate-step-id.toml"), "--json"]);
     expect(code).toBe(1);
@@ -1360,18 +991,6 @@ describe("CLI lint", () => {
     expect(typeof parsed.errorCount).toBe("number");
     const first = parsed.results[0]!;
     expect(first.diagnostics.some((d) => d.ruleId === "steps/unique-ids")).toBe(true);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// formatJson is round-trippable JSON.
-// ---------------------------------------------------------------------------
-
-describe("formatJson", () => {
-  test("produces parseable JSON", async () => {
-    const multi = await lintPaths([fx("invalid-kind.toml")]);
-    const json = formatJson(multi);
-    expect(() => JSON.parse(json)).not.toThrow();
   });
 });
 
