@@ -24,7 +24,7 @@ import {
   durableSelectorForElement,
   strategyForElement,
 } from "./strategy-array.ts";
-import { matchTarget } from "./target-matcher.ts";
+import { matchTarget, targetSnapshotOptions } from "./target-matcher.ts";
 import type {
   BatchActionVerb,
   RankedCandidate,
@@ -267,6 +267,53 @@ export interface L1Options {
   ambiguityFloor?: number;
 }
 
+async function resolveFrameTarget(
+  step: Step,
+  ctx: ResolveContext,
+  action: BatchActionVerb,
+  hints: string[],
+): Promise<StepExecution> {
+  // Browser Pilot refs belong to the main document. It resolves the authored selectors in
+  // the selected frame, without importing the parent's candidates or lock strategies.
+  const selectors = hints.filter((selector) => !selector.startsWith("ref:"));
+  if (selectors.length === 0) {
+    return {
+      ok: false,
+      tier: "L1",
+      escalate: false,
+      dispatchState: "not_dispatched",
+      ...stepMetadata(step),
+      error: `step ${step.id}: add an explicit selector for the target in the selected frame`,
+    };
+  }
+  const dispatched = await dispatchResolved(ctx, [buildBatchStep(step, action, selectors)], {
+    onFail: "stop",
+    ...(step.timeout_ms !== undefined ? { timeout: step.timeout_ms } : {}),
+  });
+  const result = dispatched.stepResult;
+  const ok =
+    result?.success === true &&
+    result.outcomeStatus !== "ambiguous" &&
+    dispatched.dispatchState === "dispatched";
+  return {
+    ok,
+    tier: "L1",
+    escalate: false,
+    ...stepMetadata(step),
+    ...dispatchMetadataFields(dispatched),
+    ...(result?.selectorUsed
+      ? { selectorUsed: result.selectorUsed, strategy: selectorUsedToStrategy(result.selectorUsed) }
+      : {}),
+    ...(dispatched.failureReason ? { failureReason: dispatched.failureReason } : {}),
+    ...(ok
+      ? {}
+      : {
+          error:
+            result?.error ?? dispatched.retryReason ?? "Target failed inside the selected frame",
+        }),
+  };
+}
+
 /**
  * Resolve + execute a step at L1. Returns a `StepExecution` tagged `tier:'L1'`. Works off EXACTLY
  * ONE snapshot — the shared `snapshot` the orchestrator threads in, or a fresh attribute-enriched
@@ -304,13 +351,15 @@ export async function resolveL1(
   const { nl, selectors: authorHints } = normalizeTarget(
     "target" in step ? step.target : undefined,
   );
+  if (ctx.driver.currentFrame() !== null) return resolveFrameTarget(step, ctx, action, authorHints);
   const intentText = nl ?? step.id;
   const repairAuthor = repairTarget !== undefined && authorHints.includes(repairTarget.selector);
   const hints = repairTarget ? (repairAuthor ? [repairTarget.selector] : []) : authorHints;
 
   // (1) ONE snapshot: reuse the orchestrator's shared attribute-enriched snapshot when provided,
   // else take a fresh one (with attributes so testid/label + native ranking see real DOM attrs).
-  const snap = snapshot ?? (await ctx.driver.snapshot({ attributes: true }));
+  const snapshotOptions = targetSnapshotOptions(nl);
+  const snap = snapshot ?? (await ctx.driver.snapshot(snapshotOptions));
   const elements = snap.interactiveElements;
 
   // Capture the PRE-ACTION page-signature basis (composite match.sig + url) so a successful
@@ -330,8 +379,7 @@ export async function resolveL1(
     minConfidence: 0,
   });
 
-  // Try authored selectors or the one literal name match. Derived fallbacks must resolve
-  // to that same element in the pre-input snapshot.
+  // Derived selectors are evidence for a lock. Only the approved ref can receive input.
   const hintCandidates = buildHintCandidates(hints);
   const { matches } = matchTarget(nl, action, snap);
   const uniqueHint = await uniqueAuthorHint(hintCandidates, elements, ctx.driver);
@@ -346,15 +394,13 @@ export async function resolveL1(
   const derivedCandidates = namedElement
     ? confirmedSelectors(buildStrategyArray(namedElement, action), namedElement, elements)
     : [];
+  const inferred =
+    !uniqueHint && namedElement
+      ? derivedCandidates.find(({ selector }) => selector === `ref:${namedElement.ref}`)
+      : undefined;
   const approvedTarget =
-    uniqueHint ??
-    derivedCandidates[0] ??
-    (hintCandidates.length === 1 ? hintCandidates[0] : undefined);
-  const allCandidates = uniqueHint
-    ? [uniqueHint]
-    : derivedCandidates.length > 0
-      ? derivedCandidates
-      : hintCandidates;
+    uniqueHint ?? inferred ?? (hintCandidates.length === 1 ? hintCandidates[0] : undefined);
+  const allCandidates = uniqueHint ? [uniqueHint] : inferred ? [inferred] : hintCandidates;
   const ambiguous = uniqueHint === undefined && matches.length > 1 && hints.length === 0;
 
   // Nothing to try (no hints, no plausible target) → escalate with whatever ranking we have.
@@ -380,15 +426,7 @@ export async function resolveL1(
   // content either, so escalation only burns L2–L4 latency/cost before failing with a worse error.
   // Probed only for zero-match hints, so the happy path (hint matched, or no iframe-capable driver)
   // is untouched.
-  //
-  // RELAXATION: skip the guard entirely once we have SWITCHED INTO a frame (a `switch_frame` step
-  // ran). While switched, browser-pilot routes the batch action into the frame root and its
-  // `locateSelectorFrame` probes the frame's OWN document, so an in-frame target is legitimately
-  // reachable — rejecting it would defeat the whole point of frame switching. The guard still fires
-  // for the genuine "target lives in an iframe you never entered" case (`currentFrame() === null`),
-  // whose error already points authors at frame switching.
-  const inFrame = ctx.driver.currentFrame?.() != null;
-  const iframeHint = inFrame ? undefined : await detectIframeOnlyHint(hints, elements, ctx.driver);
+  const iframeHint = await detectIframeOnlyHint(hints, elements, ctx.driver);
   if (iframeHint) {
     const base =
       `L1: target '${iframeHint}' exists only inside an iframe; iframes are not pierced` +
@@ -455,12 +493,31 @@ export async function resolveL1(
           : []),
       ]
     : derivedCandidates;
-  const dispatched = await dispatchResolved(ctx, [batchStep], {
-    onFail: "stop",
-    ...(repair?.deadline !== undefined || step.timeout_ms !== undefined
-      ? { timeout: remaining }
-      : {}),
-  });
+  const dispatched = await dispatchResolved(
+    ctx,
+    [batchStep],
+    {
+      onFail: "stop",
+      ...(repair?.deadline !== undefined || step.timeout_ms !== undefined
+        ? { timeout: remaining }
+        : {}),
+    },
+    {
+      allowed: true,
+      ...(inferred && namedElement
+        ? {
+            approval: {
+              element: namedElement,
+              snapshotOptions,
+              matches(snapshot, element) {
+                const { matches } = matchTarget(nl, action, snapshot);
+                return matches.length === 1 && matches[0]?.ref === element.ref;
+              },
+            },
+          }
+        : {}),
+    },
+  );
   const stepResult = dispatched.stepResult;
 
   // Defensive: a driver should always return one step for one batch step.
@@ -470,7 +527,9 @@ export async function resolveL1(
       tier: "L1",
       ...stepMetadata(step),
       candidates: ranked,
-      escalate: false,
+      escalate: dispatched.failureReason === "missing",
+      ...(dispatched.failureReason ? { failureReason: dispatched.failureReason } : {}),
+      ...(approvedTarget ? { approvedTarget } : {}),
       handoff: buildHandoff({ intent: intentText, action, ranked }),
       ...dispatchMetadataFields(dispatched),
       error: dispatched.retryReason ?? "L1: driver returned no step result",
@@ -530,7 +589,7 @@ export async function resolveL1(
         : {}),
     }),
   };
-  if (stepResult.failureReason !== undefined) exec.failureReason = stepResult.failureReason;
+  if (dispatched.failureReason !== undefined) exec.failureReason = dispatched.failureReason;
   if (stepResult.failureReason === "covered") exec.actionDeadline = deadline;
   if (stepResult.coveringElement !== undefined) exec.coveringElement = stepResult.coveringElement;
   if (stepResult.outcomeStatus === "ambiguous" || mayHaveActed) {

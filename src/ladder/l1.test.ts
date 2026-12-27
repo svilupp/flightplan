@@ -181,15 +181,21 @@ describe("L1 — durableSelector is NEVER ref:eN", () => {
     const r = await resolveL1(clickStep({ target: "Submit order" }), ctxFor(d));
     expect(r.strategy).toBe("testid");
     expect(r.durableSelector).toBe("[data-testid='submit-order']");
-    // the testid rung was offered ahead of role_name in the batch array.
     const sent =
       (d.callsTo("batch")[0]!.args[0] as Array<{ selector: string[] }>)[0]?.selector ?? [];
-    expect(sent).toEqual([
-      "ref:e7",
-      "[data-testid='submit-order']",
-      "role:button:=Submit order",
-      "text:=Submit order",
-    ]);
+    expect(sent).toEqual(["ref:e7"]);
+    expect(r.confirmedStrategies).toContainEqual({
+      selector: "[data-testid='submit-order']",
+      kind: "testid",
+    });
+    expect(r.confirmedStrategies).toContainEqual({
+      selector: "role:button:=Submit order",
+      kind: "role_name",
+    });
+    expect(r.confirmedStrategies).toContainEqual({
+      selector: "text:=Submit order",
+      kind: "scoped_text",
+    });
   });
 });
 
@@ -229,13 +235,15 @@ describe("L1 — role verification for scoped_text (risk #8)", () => {
       }),
     );
     d.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Create order" })]);
-    // Force the text: rung to win to prove it was offered.
-    d.setBatchResult(makeSuccessBatch("text:=Create order"));
+    d.setBatchResult(makeSuccessBatch("ref:e1"));
     const r = await resolveL1(clickStep({ target: "Create order" }), ctxFor(d));
     const sent =
       (d.callsTo("batch")[0]!.args[0] as Array<{ selector: string[] }>)[0]?.selector ?? [];
-    expect(sent).toContain("text:=Create order");
-    expect(r.strategy).toBe("scoped_text");
+    expect(sent).toEqual(["ref:e1"]);
+    expect(r.confirmedStrategies).toContainEqual({
+      selector: "text:=Create order",
+      kind: "scoped_text",
+    });
   });
 });
 

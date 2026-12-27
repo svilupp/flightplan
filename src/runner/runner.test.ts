@@ -1548,6 +1548,7 @@ text = "Committed"
         interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Save" })],
       }),
     );
+    driver.importRefMap({ e1: 101 });
     driver.setResolveAll([makeRankedCandidate({ ref: "e1", role: "button", name: "Save" })]);
     driver.setBatchResult(
       makeBatchResult(

@@ -162,6 +162,7 @@ const write = '[[steps]]\nid="save"\ndo="click"\ntarget="Save"\neffect="at_most_
 const confirmation = 'assert=[{type="visible",selector="css:#committed"}]';
 
 function saveButton(driver: MockDriver) {
+  driver.importRefMap({ e1: 101 });
   driver.setSnapshot(
     makeSnapshot({
       interactiveElements: [makeInteractiveElement({ ref: "e1", role: "button", name: "Save" })],
@@ -317,13 +318,17 @@ test("F5 a vanished page after dispatch retains step evidence and is inconclusiv
 test("F4 a pre-input snapshot can renumber the ref without changing the approved element", async () => {
   const { driver, opts } = fixture(write + 'assert=[{type="text",text="Committed"}]');
   const element = makeInteractiveElement({ ref: "e1", role: "button", name: "Save" });
+  let observed = false;
   let wrote = false;
   driver.onSnapshot((options) => {
-    if (options?.attributes) {
+    if (options?.attributes && !observed) {
       driver.importRefMap({ e1: 101 });
       return makeSnapshot({ interactiveElements: [element] });
     }
     driver.importRefMap({ e1: 102, e9: 101 });
+    if (options?.attributes)
+      return makeSnapshot({ interactiveElements: [{ ...element, ref: "e9" }] });
+    observed = true;
     return makeSnapshot({ text: wrote ? "Committed" : "Pending" });
   });
   driver.onBatch((steps) => {

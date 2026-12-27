@@ -92,7 +92,7 @@ export async function resolveL2(
   verifyFresh = false,
 ): Promise<StepExecution> {
   signal?.throwIfAborted();
-  const { elements, ranked, signatureBasis, intentText, action, contextByRef } =
+  const { snapshot, elements, ranked, signatureBasis, intentText, action, contextByRef } =
     await gatherCandidates(step, ctx);
   const packet = buildCandidatePacket(ranked, contextByRef);
   // note_in: the FRESH stored note (advisory context) for this target, if any (DESIGN §4).
@@ -181,6 +181,7 @@ export async function resolveL2(
       const exec = await actOnPick(step, ctx, {
         tier: "L2",
         chosen: ranked[result.index]!,
+        snapshot,
         elements,
         ranked,
         signatureBasis,

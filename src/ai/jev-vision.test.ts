@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   MockDriver,
+  makeInteractiveElement,
   makeRankedCandidate,
   makeSnapshot,
   makeSuccessBatch,
@@ -18,7 +19,15 @@ function fixture(presence = 1, options: { unsafe?: boolean; max?: number; abort?
   let dispatches = 0,
     captures = 0,
     calls = 0;
-  driver.setSnapshot(makeSnapshot({ url: "https://example.test", interactiveElements: [] }));
+  driver.setSnapshot(
+    makeSnapshot({
+      url: "https://example.test",
+      interactiveElements: [
+        makeInteractiveElement({ ref: "e1", role: "button", name: "Save" }),
+        makeInteractiveElement({ ref: "e2", role: "button", name: "Save" }),
+      ],
+    }),
+  );
   driver.setResolveAll([
     makeRankedCandidate({ role: "button", ref: "e1", name: "Save" }),
     makeRankedCandidate({ role: "button", ref: "e2", name: "Save" }),

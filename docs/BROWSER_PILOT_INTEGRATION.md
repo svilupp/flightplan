@@ -98,14 +98,15 @@ with AI enabled to relearn it before frozen replay.
 ## Selector translation
 
 Put durable selectors first and natural-language intent last in a locator list. The deterministic
-name fallback needs a unique full accessible name, label, or test ID, ignoring case, punctuation,
-spacing, and a leading article. Phrases such as “the Save button” supply the name and role.
-Fill and select can also match a unique field containing all the name words. An identifier such as
-`D1235` after the name needs evidence in the row, page text, or URL. Use an explicit selector or
-enable AI for descriptions that do not name the control. Flightplan generates and replays
-named selectors with exact matching, for example `role:button:=Save` and `text:=Save`.
-You can use Browser Pilot's selector syntax explicitly in a flow. Flightplan sends those
-authored selectors as written.
+name fallback needs a unique full accessible name, label, or test ID. It ignores case, ordinary
+punctuation, spacing, and a leading article while preserving meaningful symbols such as `+` and
+`#`. A field can also match by its name attribute. A control in a row, list item
+or article must find target identifiers and subjects in its nearest container. For controls
+outside those containers, identifiers can come from the page text or URL.
+
+Flightplan uses exact matching for learned names, such as `role:button:=Save` and `text:=Save`, and
+sends only the verified ref for a target it resolves. Author-written selectors retain their
+matching rules. After `switch_frame`, use an authored selector for that frame.
 
 Add an explicit dismiss step when a cover needs input. Flightplan gives transient covers up to
 `action_ms` to clear and reports a persistent cover before dispatch.

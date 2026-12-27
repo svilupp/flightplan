@@ -249,11 +249,12 @@
 
 <h4>L1 detail</h4>
 <p>L1 uses one snapshot. An authored selector can identify the target directly. The natural-language fallback checks the full accessible name, label, or test ID and requires a unique match.
-Generated names and legacy learned names use exact Browser Pilot selectors (<code>role:button:=Save</code>,
-<code>text:=Save</code>). Authored selectors keep their original matching rules. Driver ranking supplies context for AI. A CSS hint that exists only in an unentered iframe fails before input.</p>
+Generated names and legacy learned names match exactly (<code>role:button:=Save</code>, <code>text:=Save</code>).
+Inferred actions dispatch only the verified ref. Author-written selectors keep their matching rules.
+Identifiers and subjects must match the nearest row, list item or article when the control has one.</p>
 
 <h4>Strategy ladder</h4>
-<p>After <code>switch_frame</code> enters a same-origin iframe, the current frame is allowed and subsequent in-frame targets resolve successfully. A direct target inside an unentered same-origin iframe still fails fast through the L1 iframe guard instead of acting on a look-alike parent.</p>
+<p>After <code>switch_frame</code>, Flightplan sends authored selectors to the selected frame without consulting the parent page's candidates or locks. A target specified only by name requires an explicit frame-local selector.</p>
 <p><code>strategy-array.ts:243</code>: <code>ref:eN</code> (this-cycle only) → <code>testid</code> → <code>role_name</code> (<code>role:Role:Name</code> / <code>role:Role[N]</code>) → <code>label</code> → <code>scoped_text</code> (interactive-role only). <code>structural_fingerprint</code> is a durable last resort and is never a live batch entry. Explicit author hints may also be classified as <code>css</code>. The <code>[resolve] attributes</code> hook rides the testid tier.</p>
 
 <h3>L5 path-repair planner</h3>

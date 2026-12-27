@@ -5,13 +5,32 @@
 // cannot accidentally re-dispatch after an uncertain result.
 
 import { normalizeBatchResult } from "../driver/dispatch-metadata.ts";
-import type { BatchOptions, BatchResult, BatchStep, StepResult } from "../driver/index.ts";
-import type { ActionReceipt, DispatchState, RetryDecisionReason } from "../driver/types.ts";
+import type {
+  BatchOptions,
+  BatchResult,
+  BatchStep,
+  InteractiveElement,
+  PageSnapshot,
+  SnapshotOpts,
+  StepResult,
+} from "../driver/index.ts";
+import { isSnapshotConflict } from "../driver/snapshot-retry.ts";
+import type {
+  ActionReceipt,
+  DispatchState,
+  FailureReason,
+  RetryDecisionReason,
+} from "../driver/types.ts";
 import type { ResolveContext } from "./types.ts";
 
 export interface DispatchPolicy {
   allowed: boolean;
   reason?: string;
+  approval?: {
+    element: InteractiveElement;
+    snapshotOptions: SnapshotOpts;
+    matches: (snapshot: PageSnapshot, element: InteractiveElement) => boolean;
+  };
 }
 
 export interface DispatchResult {
@@ -20,6 +39,7 @@ export interface DispatchResult {
   dispatchState: DispatchState;
   retrySafe: boolean;
   attempts: number;
+  failureReason?: FailureReason;
   retryDecisionReason?: RetryDecisionReason;
   retryReason?: string;
   receipt: ActionReceipt;
@@ -42,28 +62,37 @@ export async function dispatchResolved(
 
   if (beforeInput) {
     const start = now();
-    const step = steps[0];
-    const selectors = typeof step.selector === "string" ? [step.selector] : (step.selector ?? []);
-    const refs = selectors.filter((selector) => selector.startsWith("ref:"));
-    const original = refs.length ? driver.exportRefMap() : undefined;
+    const approval = policy.approval;
+    const node = approval && driver.exportRefMap()[approval.element.ref];
     await beforeInput();
-    if (original) {
-      // A snapshot can renumber a ref. Keep its backend identity across the observation.
-      const current = driver.exportRefMap();
-      const refByNode = new Map(Object.entries(current).map(([ref, node]) => [node, ref]));
-      const remapped: string[] = [];
-      for (const selector of selectors) {
-        const ref = selector.slice(4);
-        if (!selector.startsWith("ref:") || original[ref] === current[ref]) {
-          remapped.push(selector);
-          continue;
-        }
-        const node = original[ref];
-        const updated = node === undefined ? undefined : refByNode.get(node);
-        if (!updated) return veto("approved element changed during pre-input observation");
-        remapped.push(`ref:${updated}`);
+    if (approval) {
+      const changed = "approved element changed during pre-input observation";
+      const remaining = opts?.timeout === undefined ? undefined : opts.timeout - (now() - start);
+      if (remaining !== undefined && remaining <= 0)
+        return veto("action deadline expired before input");
+      if (node === undefined || driver.currentFrame() !== null) return veto(changed, "missing");
+      let snapshot: PageSnapshot;
+      try {
+        snapshot = await driver.snapshot({
+          ...approval.snapshotOptions,
+          scope: "current",
+          ...(remaining !== undefined ? { retryTimeoutMs: remaining } : {}),
+        });
+      } catch (error) {
+        if (!isSnapshotConflict(error)) throw error;
+        return veto(changed, "missing");
       }
-      steps = [{ ...step, selector: remapped }];
+      const refs = driver.exportRefMap();
+      const current = snapshot.interactiveElements.find((element) => refs[element.ref] === node);
+      if (
+        !current ||
+        current.role !== approval.element.role ||
+        current.name !== approval.element.name ||
+        !approval.matches(snapshot, current)
+      ) {
+        return veto(changed, "missing");
+      }
+      steps = [{ ...steps[0], selector: [`ref:${current.ref}`] }];
     }
     if (opts?.timeout !== undefined) {
       const timeout = opts.timeout - (now() - start);
@@ -103,12 +132,20 @@ export async function dispatchResolved(
   const attempts = stepResult.attempts ?? 1;
   const retryDecisionReason = stepResult.retryDecisionReason;
   const retryReason = stepResult.retryReason ?? retryDecisionReason;
+  const failureReason =
+    stepResult.failureReason ??
+    (policy.approval &&
+    dispatchState === "not_dispatched" &&
+    /\bref\b.*\bstale\b/i.test(stepResult.error ?? "")
+      ? "missing"
+      : undefined);
   return {
     result,
     stepResult,
     dispatchState,
     retrySafe,
     attempts,
+    ...(failureReason !== undefined ? { failureReason } : {}),
     ...(retryDecisionReason !== undefined ? { retryDecisionReason } : {}),
     ...(retryReason !== undefined ? { retryReason } : {}),
     receipt: stepResult.receipt ?? {
@@ -122,7 +159,7 @@ export async function dispatchResolved(
   };
 }
 
-function veto(retryReason: string): DispatchResult {
+function veto(retryReason: string, failureReason?: FailureReason): DispatchResult {
   const receipt: ActionReceipt = {
     dispatchState: "not_dispatched",
     retrySafe: true,
@@ -135,6 +172,7 @@ function veto(retryReason: string): DispatchResult {
     dispatchState: receipt.dispatchState,
     retrySafe: true,
     attempts: 0,
+    ...(failureReason !== undefined ? { failureReason } : {}),
     retryDecisionReason: "retry_unsafe",
     retryReason,
     receipt,

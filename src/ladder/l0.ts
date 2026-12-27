@@ -12,13 +12,12 @@ import { dispatchResolved } from "./dispatch.ts";
 import { actionVerbForStep, buildBatchStep } from "./l1.ts";
 import { capturePageSignature } from "./page-signature.ts";
 import {
-  exactNamedSelector,
   parseDurableSelector,
   racePortfolio,
   resolveSelectorToElement,
   snapshotMatchCount,
 } from "./revalidate.ts";
-import { matchTarget } from "./target-matcher.ts";
+import { matchTarget, targetSnapshotOptions } from "./target-matcher.ts";
 import type { CachedRecipe, PortfolioVerdict, ResolveContext, StepExecution } from "./types.ts";
 
 /** A clean L0 cache MISS (before any replay) → escalate to L1, which may REUSE the shared snapshot. */
@@ -72,6 +71,8 @@ export async function resolveL0(
   if (!ctx.lock) {
     return miss("L0 miss: no lock hook");
   }
+  if (ctx.driver.currentFrame() !== null)
+    return miss("L0 miss: the selected frame uses its authored selectors");
 
   const cached = await ctx.lock.lookup(step, ctx);
   if (!cached) {
@@ -97,7 +98,9 @@ export async function resolveL0(
 
   // ONE snapshot serves both the signature validation and the replay context: reuse the
   // orchestrator's shared attribute-enriched snapshot when provided, else take a fresh one.
-  const snap = snapshot ?? (await ctx.driver.snapshot({ attributes: true }));
+  const { nl, selectors } = normalizeTarget(target);
+  const snapshotOptions = targetSnapshotOptions(nl);
+  const snap = snapshot ?? (await ctx.driver.snapshot(snapshotOptions));
 
   // (1) url_glob gate (cheap).
   if (!urlGlobMatches(cached.match.url_glob, snap.url)) {
@@ -113,7 +116,6 @@ export async function resolveL0(
   const signatureHit = signatureMatches(cached.match.sig, basis.sig, sigMode);
 
   const clock = ctx.now ?? Date.now;
-  const { nl, selectors } = normalizeTarget(target);
   const authored = new Set(selectors);
   const matcher = matchTarget(nl, action, snap);
   const elements = snap.interactiveElements;
@@ -122,12 +124,12 @@ export async function resolveL0(
     .find((element) => element !== undefined);
   const entries = confirmedEntries(cached);
   if (entries.length === 0) return miss("L0 miss: no confirmed lock strategy");
-  const corroborated = new Set<string>();
+  const corroborated = new Map<string, { role: string; name: string }>();
   const permits = (entry: StrategyEntry, element: InteractiveElement): boolean => {
     if (authored.has(entry.selector)) return true;
     if (authorElement && element.ref !== authorElement.ref) return false;
     if (
-      entry.ai_chosen ||
+      (entry.ai_chosen && matcher.matchesContext(element)) ||
       (matcher.matches.length === 1 && matcher.matches[0]?.ref === element.ref)
     )
       return true;
@@ -148,14 +150,16 @@ export async function resolveL0(
         )
           return false;
         const parsed = parseDurableSelector(candidate.selector);
-        return (
-          parsed?.role !== undefined &&
-          parsed.name !== undefined &&
-          matcher.matchesRoleName(parsed.role, parsed.name, element)
-        );
+        if (
+          parsed?.role === undefined ||
+          parsed.name === undefined ||
+          !matcher.matchesRoleName(parsed.role, parsed.name, element)
+        )
+          return false;
+        corroborated.set(entry.selector, { role: parsed.role, name: parsed.name });
+        return true;
       })
     ) {
-      corroborated.add(entry.selector);
       return true;
     }
     return false;
@@ -172,25 +176,25 @@ export async function resolveL0(
     };
   }
 
-  // Actionability demotion (disabled → back). Rivals were already dropped by the identity gate, so
-  // this is a pre-dispatch policy gate. Do not put unsafe fallbacks back into the batch: a failed
-  // safe selector must not silently fall through to a disabled/non-discriminating side effect.
-  // Structural fingerprints are Flightplan identity tokens, not browser-pilot action selectors.
-  // Once the snapshot proves which element they identify, replay through its ephemeral ref instead
-  // of letting the token fall through to CSS lookup and fail as an invalid selector.
-  const replay = plan.agreed.flatMap((entry) => {
-    const recipe = entry.selector;
-    const selector = selectorForReplay(recipe, elements, authored.has(recipe));
-    return selector === undefined || !isActionable(recipe, elements) ? [] : [{ recipe, selector }];
-  });
-  if (replay.length === 0) {
+  const learned = plan.winner;
+  const authoredWinner = authored.has(learned.selector);
+  const inferred = authoredWinner
+    ? undefined
+    : resolveSelectorToElement(learned.selector, elements);
+  const selector = authoredWinner
+    ? learned.selector
+    : inferred?.ref
+      ? `ref:${inferred.ref}`
+      : undefined;
+  if (!selector || !isActionable(learned.selector, elements)) {
     return {
       ...miss("L0 miss: cached target has no unique actionable selector — dispatch vetoed"),
       signatureBasis: basis,
     };
   }
-  const orderedSelectors = [...new Set(replay.map(({ selector }) => selector))];
-  const batchStep = buildBatchStep(step, action, orderedSelectors);
+  const batchStep = buildBatchStep(step, action, [selector]);
+  const choice = entries.find((entry) => entry.selector === learned.selector);
+  const originalName = corroborated.get(learned.selector);
   const deadline =
     actionDeadline ??
     clock() + (step.timeout_ms ?? ctx.actionTimeoutMs ?? DEFAULT_TIMEOUTS.action_ms);
@@ -207,6 +211,29 @@ export async function resolveL0(
     },
     {
       allowed: true,
+      ...(inferred
+        ? {
+            approval: {
+              element: inferred,
+              snapshotOptions,
+              matches(snapshot, element) {
+                const current = matchTarget(nl, action, snapshot);
+                if (
+                  resolveSelectorToElement(learned.selector, snapshot.interactiveElements)?.ref !==
+                  element.ref
+                )
+                  return false;
+                if (choice?.ai_chosen) return current.matchesContext(element);
+                if (originalName)
+                  return (
+                    current.matches.length === 0 &&
+                    current.matchesRoleName(originalName.role, originalName.name, element)
+                  );
+                return current.matches.length === 1 && current.matches[0]?.ref === element.ref;
+              },
+            },
+          }
+        : {}),
     },
   );
   const stepResult = dispatched.stepResult;
@@ -232,20 +259,6 @@ export async function resolveL0(
     }
     return failed;
   }
-  // SAFETY NET: reject a replay that acted via a selector we KNOW resolves to a DIFFERENT element
-  // than the primary (a rival that somehow led) → escalate rather than trust a wrong click.
-  if (
-    stepResult.selectorUsed !== undefined &&
-    plan.drifted.some((d) => d.selector === stepResult.selectorUsed)
-  ) {
-    return replayMiss(
-      "L0 miss: replay resolved a different element than the recipe's primary — re-resolve at L1",
-      dispatched,
-    );
-  }
-
-  const winningRecipe = replay.find(({ selector }) => selector === stepResult.selectorUsed)?.recipe;
-  const learned = plan.agreed.find((entry) => entry.selector === winningRecipe) ?? plan.winner;
   const exec: StepExecution = {
     ok: true,
     tier: "L0",
@@ -405,17 +418,4 @@ function isActionable(selector: string, elements: readonly InteractiveElement[])
   const count = snapshotMatchCount(selector, elements);
   if (count === undefined) return true; // An authored CSS selector can be opaque to the AX tree.
   return count === 1 && resolveSelectorToElement(selector, elements)?.disabled !== true;
-}
-
-/** Resolve fingerprints to refs and replay learned names exactly. */
-function selectorForReplay(
-  selector: string,
-  elements: readonly InteractiveElement[],
-  authored: boolean,
-): string | undefined {
-  if (authored) return selector;
-  if (/^label:/i.test(selector)) return undefined;
-  if (!parseDurableSelector(selector)?.fingerprint) return exactNamedSelector(selector);
-  const element = resolveSelectorToElement(selector, elements);
-  return element ? `ref:${element.ref}` : undefined;
 }

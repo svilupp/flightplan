@@ -2012,6 +2012,7 @@ async function executeSteps(
         // `inconclusive` via the same handler as a single-step AI call.
         if (
           !isGuardedDriver(driver) &&
+          driver.currentFrame() === null &&
           runtime?.hooks.resolveBatchL3 &&
           !batchResults.has(step.id) &&
           isVisionBatchable(step) &&

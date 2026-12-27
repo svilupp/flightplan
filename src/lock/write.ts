@@ -285,7 +285,7 @@ export interface WriteDecision {
  *                                              re-rank is not a run-failing drift). Revalidated
  *                                              hits additionally refresh the stale sig.
  *   - no durable selector to persist         → no target, healed=false.
- *   - no existing recipe (first learn)       → target = fresh portfolio, healed=false.
+ *   - no recipe for the bound target         → target = fresh portfolio, healed=false.
  *   - existing recipe, winner UNCHANGED      → target = re-ranked portfolio, healed=false.
  *   - existing recipe, winner DRIFTED        → target = merged portfolio, healed=true;
  *                                              fail = (mode === 'frozen').
@@ -382,8 +382,8 @@ export function decideLockWrite(input: WriteDecisionInput): WriteDecision {
     return { healed: false, fail: false, note: "no durable selector (no write)" };
   }
 
-  // First learn: no existing recipe for this step yet.
-  if (!existing) {
+  // A new bound target has no applicable recipe, even when this step ID has a cached portfolio.
+  if (!existing || (step.target !== undefined && existing.target !== step.target)) {
     const target = recipeFromExecution(step, execution, match, recipeOpts);
     return { healed: false, fail: false, target, note: "first learn: new recipe" };
   }

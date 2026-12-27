@@ -5,7 +5,7 @@ import type { Step } from "../flow/types.ts";
 import { mayHaveDispatched } from "./dispatch.ts";
 import { actionVerbForStep, type L1Options, resolveL1 } from "./l1.ts";
 import { resolveSelectorToElement } from "./revalidate.ts";
-import { matchTarget } from "./target-matcher.ts";
+import { matchTarget, targetSnapshotOptions } from "./target-matcher.ts";
 import type { ResolutionAttempt, ResolveContext, StepExecution } from "./types.ts";
 
 /** The three repairable L1 failure classes. */
@@ -154,7 +154,7 @@ async function pollUntilEnabled(
   const authored = selectors.includes(approved.selector);
   for (let tick = 1; tick <= pollMaxTicks; tick++) {
     await sleep(pollIntervalMs);
-    const snapshot = await ctx.driver.snapshot({ attributes: true });
+    const snapshot = await ctx.driver.snapshot(targetSnapshotOptions(nl));
     const { matches } = matchTarget(nl, action, snapshot);
     const element = authored
       ? resolveSelectorToElement(approved.selector, snapshot.interactiveElements)

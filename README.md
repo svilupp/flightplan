@@ -737,9 +737,11 @@ NAME, never the key value.
 
 **Lock replay needs a confirmed selector for the current target.** Flightplan records selectors
 that identify the acted-on element before input, then credits them after the step passes.
-The bound target must still match on replay, including in frozen mode. An older lock learned by
-AI may need to be relearned if the control's name differs from the target. Several identical
-controls need a unique authored selector or a fresh AI choice.
+The bound target must still match on replay. A changed binding is a cache miss even in frozen mode.
+Flightplan dispatches inferred targets through their verified ref and resolves a stale ref again.
+After entering a frame, use a selector authored for that frame. An older lock learned by AI may
+need to be relearned if the control's name differs from the target. Several identical controls
+need a unique authored selector or a fresh AI choice.
 
 Deterministic recovery waits for transient covers within `action_ms`. Add an explicit dismissal
 step when the page requires consent or another action to clear the cover.

@@ -14,6 +14,10 @@ const PAGE = `<!doctype html>
 </body></html>`;
 
 const framePages: Record<string, string> = {
+  "/presentation-table": `<output id="ledger"></output><table role="presentation">
+    <tr><td>D1235</td><td>Shipped</td></tr>
+    <tr><td>D1236</td><td><button onclick="document.querySelector('#ledger').textContent='D1236'">Delete</button></td></tr>
+    </table>`,
   "/save-controls": `<h1>Orders</h1><output id="ledger"></output>
     <button id="save" onclick="document.querySelector('#ledger').textContent='saved'">Save</button>`,
   "/frame-host": `<h1>Committed</h1>
@@ -51,6 +55,29 @@ describe("BrowserPilotDriver background automation page", () => {
   afterAll(async () => {
     await driver?.teardown();
     await server?.stop(true);
+  });
+
+  integrationTest("a presentational row keeps identifiers local", async () => {
+    const active = driver!;
+    await active.goto(`http://127.0.0.1:${server!.port}/presentation-table`, {
+      waitForNavigation: false,
+    });
+    const click = (id: string) =>
+      resolveStep(
+        { id: "act", do: "click", effect: "at_most_once", target: `the Delete button for ${id}` },
+        { driver: active },
+      );
+    expect((await click("D1235")).execution).toMatchObject({
+      ok: false,
+      dispatchState: "not_dispatched",
+    });
+    expect(await active.evaluateExpression("document.querySelector('#ledger').textContent")).toBe(
+      "",
+    );
+    expect((await click("D1236")).execution.ok).toBe(true);
+    expect(await active.evaluateExpression("document.querySelector('#ledger').textContent")).toBe(
+      "D1236",
+    );
   });
 
   integrationTest(
@@ -93,15 +120,15 @@ describe("BrowserPilotDriver background automation page", () => {
         await active.goto(url, { waitForNavigation: false });
         const control = await resolveStep(step, { driver: active, ...(lock ? { lock } : {}) });
         expect(control.execution.ok).toBe(true);
+        expect(control.execution.selectorUsed).toMatch(/^ref:e\d+$/);
         expect((await active.elementState("#ledger")).text).toBe("saved");
         expect(control.execution.tier).toBe(locked ? "L0" : "L1");
 
         await active.goto(url, { waitForNavigation: false });
-        const attempts: string[][] = [];
+        let batches = 0;
         const batch = active.batch.bind(active);
         active.batch = (steps, options) => {
-          const value = steps[0]?.selector;
-          attempts.push(typeof value === "string" ? [value] : (value ?? []));
+          batches++;
           return batch(steps, options);
         };
         try {
@@ -120,12 +147,7 @@ describe("BrowserPilotDriver background automation page", () => {
           });
           expect(result.execution.dispatchState).toBe("not_dispatched");
           expect((await active.elementState("#ledger")).text).toBe("");
-          if (locked?.strategy === "scoped_text") expect(attempts[0]).toEqual(["text:=Save"]);
-          else if (locked) expect(attempts[0]).toEqual(["role:button:=Save"]);
-          else
-            expect(attempts[0]).toEqual(
-              expect.arrayContaining(["role:button:=Save", "text:=Save"]),
-            );
+          expect(batches).toBe(0);
         } finally {
           active.batch = batch;
         }

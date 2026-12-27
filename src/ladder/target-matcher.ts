@@ -1,4 +1,9 @@
-import type { InteractiveElement, PageSnapshot, SnapshotNode } from "../driver/index.ts";
+import type {
+  InteractiveElement,
+  PageSnapshot,
+  SnapshotNode,
+  SnapshotOpts,
+} from "../driver/index.ts";
 import { isInteractiveRole } from "./fuzzy.ts";
 import type { BatchActionVerb } from "./types.ts";
 
@@ -41,23 +46,35 @@ const roles: Record<string, readonly string[]> = {
   iframe: ["iframe"],
 };
 
+const qualifierWords =
+  "in|inside|for|on|of|at|with|within|from|to|next|near|under|above|below|after|before";
 const rolePhrase = new RegExp(
-  `(?:^| )(${Object.keys(roles).join("|")})(?=$| (?:in|inside|for|on|of|at|with|within|from|to|next|near|under|above|below|after|before) )`,
+  `(?:^| )(${Object.keys(roles).join("|")})(?=$| (?:${qualifierWords}) )`,
+  "g",
 );
+const qualifier = new RegExp(`^(${qualifierWords}) (.+)$`);
+const nextQualifier = new RegExp(` (?:${qualifierWords}) `);
+const containers = new Set(["row", "layouttablerow", "listitem", "article"]);
 
 function words(value: string): string[] {
   return (
     value
       .normalize("NFKC")
       .toLowerCase()
-      .match(/[\p{L}\p{M}\p{N}]+/gu) ?? []
+      .match(/[\p{L}\p{M}\p{N}]+|[\p{S}#]+|-(?![\p{L}\p{M}])/gu) ?? []
   );
 }
 
+function withoutArticle(name: string): string {
+  return name.replace(/^(?:a|an|the) /, "");
+}
+
 function nameOf(value: string): string {
-  return words(value)
-    .join(" ")
-    .replace(/^(?:a|an|the)(?: |$)/, "");
+  return withoutArticle(words(value).join(" "));
+}
+
+function testIdName(value: string): string {
+  return nameOf(value).replace(/\bbtn\b/g, "button");
 }
 
 function decodeUrl(url: string): string {
@@ -68,111 +85,147 @@ function decodeUrl(url: string): string {
   }
 }
 
-/** Map each node in a table row to the words of that row (without snapshot ref labels). */
-function rowWords(
-  tree: readonly SnapshotNode[],
-  refs: ReadonlySet<string>,
-): Map<string, Set<string>> {
-  const rows = new Map<string, Set<string>>();
-  function visit(node: SnapshotNode, parentRow?: Set<string>) {
-    const row = node.role === "row" ? new Set<string>() : parentRow;
-    if (row) {
-      for (const word of words(node.name ?? "")) row.add(word);
-      if (node.ref && refs.has(node.ref)) rows.set(node.ref, row);
+/** Each control reads only the words of its nearest row, list item or article. */
+function containerWords(tree: readonly SnapshotNode[]): Map<string, Set<string>> {
+  const byRef = new Map<string, Set<string>>();
+  function visit(node: SnapshotNode, outer?: Set<string>) {
+    const container = containers.has(node.role) ? new Set<string>() : outer;
+    if (container) {
+      for (const word of words(node.name ?? "")) container.add(word);
+      if (node.ref) byRef.set(node.ref, container);
     }
-    for (const child of node.children ?? []) visit(child, row);
+    for (const child of node.children ?? []) visit(child, container);
   }
   for (const node of tree) visit(node);
-  return rows;
+  return byRef;
 }
 
-/**
- * Resolve the author's literal name against the already captured page. Native ranker scores are
- * for model handoff. They cannot authorize input or break a tie between two matching controls.
- */
+function describeName(target: string | undefined) {
+  const fullName = nameOf(target ?? "");
+  const phrase = [...fullName.matchAll(rolePhrase)].at(-1);
+  const name = phrase ? fullName.slice(0, phrase.index) : fullName;
+  const role = phrase?.[1];
+  const expectedRoles = role ? roles[role] : undefined;
+  const testId = testIdName(phrase ? fullName.slice(0, phrase.index + phrase[0].length) : fullName);
+  const suffix = phrase ? fullName.slice(phrase.index + phrase[0].length).trim() : "";
+  const identifiers = words(suffix).filter((word) => /\p{N}/u.test(word));
+  const subject = qualifier.exec(suffix);
+  const subjectWords =
+    subject?.[2] && (subject[1] === "for" || subject[1] === "of")
+      ? words(withoutArticle(subject[2].split(nextQualifier, 1)[0] ?? ""))
+      : [];
+  return { fullName, name, expectedRoles, testId, identifiers, subjectWords };
+}
+
+export function targetSnapshotOptions(target: string | undefined): SnapshotOpts {
+  const { identifiers, subjectWords } = describeName(target);
+  return {
+    attributes: true,
+    ...(identifiers.length || subjectWords.length ? { targetContainers: true } : {}),
+  };
+}
+
+/** Native ranker scores are for model handoff. Only literal, unambiguous matches authorize input. */
 export function matchTarget(
   target: string | undefined,
   action: BatchActionVerb,
   snapshot: PageSnapshot,
 ) {
-  const normalized = nameOf(target ?? "");
-  const phrase = rolePhrase.exec(normalized);
-  const name = phrase ? normalized.slice(0, phrase.index) : normalized;
-  const expectedRoles = phrase?.[1] ? roles[phrase[1]] : undefined;
-  const identifiers = phrase
-    ? normalized
-        .slice(phrase.index + phrase[0].length)
-        .trim()
-        .split(" ")
-        .filter((word) => /\p{N}/u.test(word))
-    : [];
-  const nameWords = name.split(" ");
+  const { fullName, name, expectedRoles, testId, identifiers, subjectWords } = describeName(target);
+  const containerQualifiers = [...identifiers, ...subjectWords];
   const fieldRoles =
     action === "fill" ? textFields : action === "select" ? selectionFields : undefined;
 
-  function roleFits(role: string): boolean {
-    return (
-      (fieldRoles ? fieldRoles.includes(role) : isInteractiveRole(role)) &&
-      (expectedRoles === undefined || expectedRoles.includes(role))
-    );
+  function roleFits(value: string) {
+    return fieldRoles ? fieldRoles.includes(value) : isInteractiveRole(value);
   }
 
-  function elementNames(element: InteractiveElement): string[] {
-    const attrs = element.attributes;
-    return [
-      element.name,
-      attrs?.["aria-label"],
-      attrs?.["data-testid"],
-      attrs?.["data-test"],
-      attrs?.["data-qa"],
-    ].map((value) => nameOf(value ?? ""));
+  let localWords: Map<string, Set<string>> | undefined;
+  let pageWords: Set<string> | undefined;
+  const wordsByContainer = new Map<string, Set<string>>();
+  function matchesContext(element: InteractiveElement): boolean {
+    if (!containerQualifiers.length) return true;
+    if (snapshot.targetContainers) {
+      const text = snapshot.targetContainers.get(element.ref);
+      if (text === undefined) return false;
+      if (text !== null) {
+        let local = wordsByContainer.get(text);
+        if (!local) {
+          local = new Set(words(text));
+          wordsByContainer.set(text, local);
+        }
+        return containerQualifiers.every((word) => local.has(word));
+      }
+    } else {
+      localWords ??= containerWords(snapshot.accessibilityTree);
+      const local = localWords.get(element.ref);
+      if (local) return containerQualifiers.every((word) => local.has(word));
+    }
+    if (!identifiers.length) return true;
+    // Browser Pilot renders page text lazily. A qualifier inside a container never needs it.
+    pageWords ??= new Set([
+      ...words(decodeUrl(snapshot.url)),
+      ...words(snapshot.text.replace(/(?:^|\s)ref:e\d+(?=\s|$)/gi, " ")),
+    ]);
+    return identifiers.every((word) => pageWords?.has(word));
   }
 
-  const eligible = name
-    ? snapshot.interactiveElements.filter((el) => roleFits(el.role.toLowerCase()))
+  const eligible = fullName
+    ? snapshot.interactiveElements.filter((element) => roleFits(element.role.toLowerCase()))
     : [];
-  const named = eligible.map((element) => ({ element, names: elementNames(element) }));
-
-  // The snapshot's page text is lazy in Browser Pilot. Only read it for an identifier check.
-  let text: Set<string> | undefined;
-  let rows: Map<string, Set<string>> | undefined;
-  const hasIdentifiers = (element: InteractiveElement): boolean => {
-    if (identifiers.length === 0) return true;
-    rows ??= rowWords(snapshot.accessibilityTree, new Set(eligible.map((el) => el.ref)));
-    const row = rows.get(element.ref);
-    if (row && identifiers.every((id) => row.has(id))) return true;
-    const pageWords =
-      text ??
-      new Set([
-        ...words(decodeUrl(snapshot.url)),
-        ...words(snapshot.text.replace(/(?:^|\s)ref:e\d+(?=\s|$)/gi, " ")),
-      ]);
-    text = pageWords;
-    return identifiers.every((id) => pageWords.has(id));
-  };
-
-  const exact = named.filter(
-    ({ element, names }) => names.includes(name) && hasIdentifiers(element),
+  const named = eligible.map((element) => {
+    const attrs = element.attributes;
+    return {
+      element,
+      names: [
+        element.name,
+        attrs?.["aria-label"],
+        fields.includes(element.role.toLowerCase()) ? attrs?.name : undefined,
+      ].map((value) => nameOf(value ?? "")),
+      testIds: [attrs?.["data-testid"], attrs?.["data-test"], attrs?.["data-qa"]].map((value) =>
+        testIdName(value ?? ""),
+      ),
+    };
+  });
+  const whole = named.filter(
+    ({ element, names }) => names.includes(fullName) && matchesContext(element),
   );
+  const byRole = expectedRoles
+    ? named.filter(({ element }) => expectedRoles.includes(element.role.toLowerCase()))
+    : named;
+  const exact = whole.length
+    ? whole
+    : byRole.filter(
+        ({ element, names, testIds }) =>
+          ((name !== "" && names.includes(name)) || testIds.includes(testId)) &&
+          matchesContext(element),
+      );
+  const required = name.split(" ");
   const matches =
-    exact.length || !fieldRoles
+    exact.length || !fieldRoles || !name
       ? exact
-      : named.filter(
+      : byRole.filter(
           ({ element, names }) =>
             names.some((value) => {
               const candidate = new Set(value.split(" "));
-              return nameWords.every((word) => candidate.has(word));
-            }) && hasIdentifiers(element),
+              return required.every((word) => candidate.has(word));
+            }) && matchesContext(element),
         );
+
   return {
     matches: matches.map(({ element }) => element),
+    matchesContext,
     matchesRoleName(role: string, label: string, element: InteractiveElement): boolean {
+      const actualRole = role.toLowerCase();
+      const labelName = nameOf(label);
       return (
-        name !== "" &&
-        role.toLowerCase() === element.role.toLowerCase() &&
-        roleFits(role.toLowerCase()) &&
-        nameOf(label) === name &&
-        hasIdentifiers(element)
+        labelName !== "" &&
+        actualRole === element.role.toLowerCase() &&
+        roleFits(actualRole) &&
+        (labelName === fullName ||
+          (labelName === name &&
+            (expectedRoles === undefined || expectedRoles.includes(actualRole)))) &&
+        matchesContext(element)
       );
     },
   };

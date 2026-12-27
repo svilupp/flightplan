@@ -27,7 +27,6 @@ import {
   getBuildProvenance,
   normalizeProviderSelector,
   type Page,
-  type PageSnapshot,
   restoreCookieState,
   type Step,
   TargetNotFoundError,
@@ -51,6 +50,7 @@ import { KeyboardPreflightError } from "./keyboard.ts";
 import { clickStep, NavigationFailure, pressStep, submitOptions } from "./navigation.ts";
 import { InvalidSelectorError, normalizeSelectorArg } from "./normalize-selector.ts";
 import { retrySnapshotConflict } from "./snapshot-retry.ts";
+import { captureTargetContainers } from "./target-containers.ts";
 import type {
   ActionOpts,
   BatchOptions,
@@ -68,6 +68,7 @@ import type {
   NewPageExpectation,
   NewPageResult,
   PageHandle,
+  PageSnapshot,
   PageStateObservation,
   RankedCandidate,
   RecordOpts,
@@ -1002,7 +1003,13 @@ export class BrowserPilotDriver implements Driver {
       }
       return frame.inMain(() =>
         retrySnapshotConflict(
-          () => (Object.keys(bpOpts).length > 0 ? page.snapshot(bpOpts) : page.snapshot()),
+          async () => {
+            const snapshot = await (Object.keys(bpOpts).length > 0
+              ? page.snapshot(bpOpts)
+              : page.snapshot());
+            if (opts?.targetContainers) await captureTargetContainers(page, snapshot);
+            return snapshot;
+          },
           this.hostOptions.acquisitionContext,
           opts?.retryTimeoutMs,
         ),

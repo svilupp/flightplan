@@ -477,7 +477,7 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
     expect(driver.callsTo("batch")).toHaveLength(1);
     // The PRIMARY leads; the rival `role:button:Submit` was DROPPED (never sent to the batch).
     const sent = (driver.callsTo("batch")[0]!.args[0] as BatchStep[])[0]!.selector as string[];
-    expect(firstReplaySelector(driver)).toBe("[data-testid='save']");
+    expect(firstReplaySelector(driver)).toBe("ref:e2");
     expect(sent).not.toContain("role:button:Submit");
     // The rival is stamped as drift so it sinks and never leads a future replay.
     expect(r.portfolio?.drifted.map((d) => d.selector)).toContain("role:button:Submit");
@@ -581,7 +581,7 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
     expect(r.escalate).toBe(false);
     expect(r.durableSelector).toBe("role:button[2]");
     expect(driver.callsTo("batch")).toHaveLength(1);
-    expect(firstReplaySelector(driver)).toBe("role:button[2]");
+    expect(firstReplaySelector(driver)).toBe("ref:e3");
   });
 
   test("a legacy role selector replays the same named control with exact matching", async () => {
@@ -596,6 +596,6 @@ describe("L0 — actionability + discrimination gate (Tasks B/C)", () => {
     const r = await resolveL0(step, { driver, now: () => 0, lock: hookFor(recipe) });
     expect(r.ok).toBe(true);
     expect(driver.callsTo("batch")).toHaveLength(1);
-    expect(firstReplaySelector(driver)).toBe("role:button:=Create order");
+    expect(firstReplaySelector(driver)).toBe("ref:e2");
   });
 });

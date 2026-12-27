@@ -62,6 +62,33 @@ function fixture() {
   };
 }
 
+test("a new bound target is a frozen cache miss even when the old step has a lock", async () => {
+  const f = fixture();
+  const flowSource =
+    header +
+    '[inputs]\nid="D1235"\n' +
+    '[[steps]]\nid="act"\ndo="click"\neffect="at_most_once"\n' +
+    "target=\"[data-testid='row-${inputs.id}']\"\n";
+  const execute = (id: string, frozen: boolean, clicks: string[]) => {
+    const driver = page([button("e1", "Approve", `row-${id}`)]);
+    driver.onBatch((steps) => {
+      expect(steps[0]?.selector).toEqual([`[data-testid='row-${id}']`]);
+      clicks.push(id);
+      return makeSuccessBatch(`[data-testid='row-${id}']`);
+    });
+    return f.run(driver, { flowSource, inputs: { id }, frozen });
+  };
+  const clicks: string[] = [];
+  expect((await execute("D1235", false, clicks)).summary.verdict).toBe("passed");
+  const priorLock = await f.fs.readTextFile(lockPath);
+  expect(priorLock).toContain("D1235");
+  const result = await execute("D1236", true, clicks);
+  expect(clicks).toEqual(["D1235", "D1236"]);
+  expect(result.summary.verdict).toBe("passed");
+  expect(result.summary.drift_count).toBe(0);
+  expect(await f.fs.readTextFile(lockPath)).toBe(priorLock);
+});
+
 function button(ref: string, name: string, testid?: string) {
   return makeInteractiveElement({
     ref,

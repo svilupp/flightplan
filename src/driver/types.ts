@@ -46,7 +46,10 @@ import type { Strategy } from "../types.ts";
  * `[data-backend-node-id="N"]` — NOT a usable DOM selector; resolve by `ref:eN` within a
  * cycle, never persist it (PLAN.md §3 gotchas / FINDINGS §3).
  */
-export type PageSnapshot = BpPageSnapshot;
+export type PageSnapshot = BpPageSnapshot & {
+  /** Nearest target container by ref. Null means the control is outside any container. */
+  targetContainers?: ReadonlyMap<string, string | null>;
+};
 
 /**
  * The live-DOM state of an arbitrary selector, from browser-pilot's `Page.elementState`. Unlike
@@ -235,6 +238,8 @@ export interface SnapshotOpts {
   scope?: "current" | "main";
   /** Opt-in DOM-attribute enrichment (Phase 7 Change 3a). Default off. */
   attributes?: boolean;
+  /** Read the nearest DOM containers for targets with contextual qualifiers. */
+  targetContainers?: boolean;
   /**
    * EXTRA DOM attribute names to capture onto `InteractiveElement.attributes` beyond the built-in
    * set (`data-testid`/`data-test`/`data-qa`/`id`/`class`/`name`/`type`), forwarded to

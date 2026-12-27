@@ -9,6 +9,7 @@ import {
 } from "../driver/index.ts";
 import { resolveL1 } from "./l1.ts";
 import { resolveStep } from "./orchestrator.ts";
+import { matchTarget } from "./target-matcher.ts";
 
 function targetPage(name: string, options: { text?: string; url?: string; role?: string } = {}) {
   const role = options.role ?? "button";
@@ -23,6 +24,228 @@ function targetPage(name: string, options: { text?: string; url?: string; role?:
     .setResolveAll([makeRankedCandidate({ ref: "e1", role, name, score: 0.9 })])
     .setBatchResult(makeSuccessBatch("ref:e1"));
 }
+
+for (const role of ["row", "listitem", "article"] as const) {
+  test(`target qualifiers belong to the nearest ${role}`, () => {
+    const wrong = makeInteractiveElement({ ref: "e1", role: "button", name: "Delete" });
+    const right = makeInteractiveElement({ ref: "e2", role: "button", name: "Delete" });
+    const snapshot = makeSnapshot({
+      url: "https://fixture.test/D1235",
+      text: "Alice D1235 Bob D1236",
+      interactiveElements: [wrong, right],
+      accessibilityTree: [
+        {
+          role,
+          children: [
+            { role: "StaticText", name: "Alice D1235" },
+            { role, children: [{ role: "StaticText", name: "Bob D1236" }, wrong] },
+            right,
+          ],
+        },
+      ],
+    });
+    for (const target of ["the Delete button for D1235", "the Delete button of Alice"]) {
+      expect(matchTarget(target, "click", snapshot).matches).toEqual([right]);
+    }
+    expect(
+      matchTarget("the Delete button in the consent banner", "click", snapshot).matches,
+    ).toEqual([wrong, right]);
+  });
+}
+
+test("whole names and meaningful symbols survive role and article parsing", () => {
+  const pairs = [
+    ["button", "Copy link to clipboard"],
+    ["link", "Copy"],
+    ["switch", "Switch to dark mode"],
+    ["link", "Link to GitHub"],
+    ["button", "+1"],
+    ["button", "-1"],
+    ["button", "C++"],
+    ["button", "C#"],
+    ["button", "Zoom +"],
+    ["button", "Zoom -"],
+    ["button", "The"],
+  ] as const;
+  const elements = pairs.map(([role, name], index) =>
+    makeInteractiveElement({ ref: `e${index + 1}`, role, name }),
+  );
+  const snapshot = makeSnapshot({ interactiveElements: elements });
+  for (const [target, index] of [
+    ["the Copy link to clipboard button", 0],
+    ["Switch to dark mode", 2],
+    ["Link to GitHub", 3],
+    ["the +1 button", 4],
+    ["the C++ button", 6],
+    ["the Zoom + button", 8],
+    ['the "The" button', 10],
+  ] as const) {
+    expect(matchTarget(target, "click", snapshot).matches).toEqual([elements[index]!]);
+  }
+});
+
+test("test ids match the full name, and fields can match their name attribute", () => {
+  const elements = [
+    makeInteractiveElement({
+      ref: "e1",
+      role: "button",
+      name: "",
+      attributes: { "data-testid": "trash-icon" },
+    }),
+    makeInteractiveElement({
+      ref: "e2",
+      role: "button",
+      name: "",
+      attributes: { "data-testid": "save-btn" },
+    }),
+    makeInteractiveElement({ ref: "e3", role: "textbox", name: "", attributes: { name: "email" } }),
+    makeInteractiveElement({
+      ref: "e4",
+      role: "button",
+      name: "",
+      attributes: { "data-testid": "trash" },
+    }),
+  ];
+  const snapshot = makeSnapshot({ interactiveElements: elements });
+  expect(matchTarget("the trash icon", "click", snapshot).matches).toEqual([elements[0]!]);
+  expect(matchTarget("the Save button", "click", snapshot).matches).toEqual([elements[1]!]);
+  expect(matchTarget("the Email field", "fill", snapshot).matches).toEqual([elements[2]!]);
+  expect(matchTarget("the Email field", "click", snapshot).matches).toEqual([elements[2]!]);
+});
+
+test("inferred actions dispatch a ref alone and an authored selector keeps its text", async () => {
+  const element = makeInteractiveElement({
+    ref: "e1",
+    role: "button",
+    name: "Save",
+    attributes: { "data-testid": "primary" },
+  });
+  const driver = targetPage("Save").setSnapshot(makeSnapshot({ interactiveElements: [element] }));
+  await resolveL1({ id: "act", do: "click", target: "the Save button" }, { driver });
+  await resolveL1({ id: "authored", do: "click", target: "role:button:Save" }, { driver });
+  expect(driver.callsTo("batch").map(({ args }) => args[0])).toEqual([
+    [expect.objectContaining({ selector: ["ref:e1"] })],
+    [expect.objectContaining({ selector: ["role:button:Save"] })],
+  ]);
+});
+
+test("a selected frame never consults the parent's candidates or lock", async () => {
+  const driver = targetPage("Pay").setSnapshot(
+    makeSnapshot({
+      interactiveElements: [
+        makeInteractiveElement({
+          ref: "e1",
+          role: "button",
+          name: "Pay",
+          attributes: { "data-testid": "submit" },
+        }),
+      ],
+    }),
+  );
+  await driver.switchToFrame("#payment");
+  driver.onBatch((steps) => {
+    const selectors = steps[0]!.selector as string[];
+    return selectors.includes("[data-testid='pay']")
+      ? makeFailureBatch("missing")
+      : makeSuccessBatch(selectors[0]!);
+  });
+  let lookups = 0;
+  const result = await resolveStep(
+    { id: "pay", do: "click", target: ["[data-testid='pay']", "the Pay button"] },
+    {
+      driver,
+      lock: {
+        lookup: async () => {
+          lookups++;
+          return undefined;
+        },
+      },
+    },
+  );
+  expect(result.execution).toMatchObject({ ok: false, dispatchState: "not_dispatched" });
+  expect(driver.callsTo("batch")[0]?.args[0]).toEqual([
+    expect.objectContaining({ selector: ["[data-testid='pay']"] }),
+  ]);
+  expect(driver.callsTo("snapshot")).toHaveLength(0);
+  expect(lookups).toBe(0);
+});
+
+for (const change of ["label", "container", "backend"] as const) {
+  test(`pre-input identity rejects a changed ${change} on the approved ref`, async () => {
+    const element = makeInteractiveElement({ ref: "e1", role: "button", name: "Delete" });
+    const snapshot = (name: string, id: string) =>
+      makeSnapshot({
+        interactiveElements: [{ ...element, name }],
+        accessibilityTree: [
+          {
+            role: "row",
+            children: [
+              { role: "cell", name: id },
+              { ...element, name },
+            ],
+          },
+        ],
+      });
+    const driver = targetPage("Delete").setSnapshot(snapshot("Delete", "D1235"));
+    driver.importRefMap({ e1: 101 });
+    const result = await resolveL1(
+      { id: "act", do: "click", target: "the Delete button for D1235" },
+      {
+        driver,
+        beforeInput: async () => {
+          driver.importRefMap({ e1: change === "backend" ? 102 : 101 });
+          driver.setSnapshot(
+            snapshot(
+              change === "label" ? "Remove all" : "Delete",
+              change === "container" ? "D1236" : "D1235",
+            ),
+          );
+        },
+      },
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      dispatchState: "not_dispatched",
+      failureReason: "missing",
+    });
+    expect(driver.callsTo("batch")).toHaveLength(0);
+  });
+}
+
+test("a lost inferred ref uses missing repair and resolves a fresh ref", async () => {
+  const snapshot = (ref: string) =>
+    makeSnapshot({
+      interactiveElements: [
+        makeInteractiveElement({
+          ref,
+          role: "button",
+          name: "Save",
+          attributes: { "data-testid": "primary" },
+        }),
+      ],
+    });
+  const driver = targetPage("Save").setSnapshot(snapshot("e1"));
+  let input = 0;
+  let attempt = 0;
+  driver.onBatch((steps) => {
+    const selector = steps[0]?.selector;
+    if (attempt++ === 0) {
+      expect(selector).toEqual(["ref:e1"]);
+      driver.setSnapshot(snapshot("e2"));
+      return makeFailureBatch("missing");
+    }
+    expect(selector).toEqual(["ref:e2"]);
+    input++;
+    return makeSuccessBatch("ref:e2");
+  });
+  const result = await resolveStep(
+    { id: "act", do: "click", target: "the Save button" },
+    { driver, sleep: async () => {} },
+  );
+  expect(result.execution.ok).toBe(true);
+  expect(input).toBe(1);
+  expect(result.attempts.some(({ note }) => note?.startsWith("repair:missing"))).toBe(true);
+});
 
 for (const [target, candidate] of [
   ["Delete Alice", "Delete Bob"],
