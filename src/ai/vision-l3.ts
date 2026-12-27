@@ -366,7 +366,7 @@ export async function resolveBatchL3(
       : await resolveL3(rt, first!.step, syntheticPrior(), ctx),
   ];
   for (const target of later) {
-    if (!results.at(-1)!.ok) break;
+    if (!results.at(-1)!.ok || target.step.effect === "at_most_once") break;
     const pick = byKey?.get(target.key);
     if (!pick) break;
     const fresh = await gatherCandidates(target.step, ctx, { maxResults: 12 }).catch(

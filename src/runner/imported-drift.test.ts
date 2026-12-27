@@ -8,9 +8,13 @@ import {
   makeRankedCandidate,
   makeSnapshot,
   makeSuccessBatch,
+  selectorUsedToStrategy,
 } from "../driver/index.ts";
 import { computeSourceHash } from "../flow/load.ts";
+import type { Step } from "../flow/types.ts";
+import type { StepExecution } from "../ladder/index.ts";
 import { emptyLock, parseLockFile, serializeLock } from "../lock/index.ts";
+import { LockSession } from "../lock/session.ts";
 import { runFlow } from "./runner.ts";
 
 const url = "http://localhost:3000/";
@@ -124,4 +128,45 @@ test("a root step that reuses a module's step id for another target learns in th
     drift_count: 0,
     steps: [{ tier: "L0" }],
   });
+});
+
+test("a heal goes to the lock that held the recipe when two modules share an id", async () => {
+  const lock = (step: string) => ({
+    path: `/${step}.lock.toml`,
+    dirty: false,
+    lock: {
+      ...emptyLock("flow.toml", "hash"),
+      targets: [
+        {
+          step,
+          target: "the Save button",
+          match: { url_glob: url, sig: "stale" },
+          strategies: [{ kind: "testid" as const, selector: "[data-testid='old']", greens: 1 }],
+        },
+      ],
+    },
+  });
+  const fs = memoryFileSystem();
+  const session = new LockSession(
+    { path: "/root.lock.toml", lock: emptyLock("root", "hash"), dirty: false },
+    ["open", "save"].map((step) => ({ tracked: lock(step), namespace: "billing" })),
+    {
+      mode: "auto",
+      inferStrategy: selectorUsedToStrategy,
+      hookOptions: { namespaceFor: () => "billing" },
+      fs,
+    },
+  );
+  const result = session.recordResolution(
+    { id: "save", do: "click", target: "the Save button" } as Step,
+    {
+      ok: true,
+      tier: "L1",
+      escalate: false,
+      durableSelector: "role:button:=Save",
+      signatureBasis: { url, sig: "fresh" },
+    } as StepExecution,
+  );
+  expect(result.healed).toBe(true);
+  expect(await session.flush()).toEqual(["/save.lock.toml"]);
 });

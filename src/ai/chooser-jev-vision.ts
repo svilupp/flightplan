@@ -9,11 +9,7 @@ import {
   escalateExecution,
   gatherCandidates,
 } from "./resolve-common.ts";
-import {
-  captureVisualEvidence,
-  type JevVisualEvidence,
-  validateVisualEvidence,
-} from "./vision-evidence.ts";
+import { captureVisualEvidence, validateVisualEvidence } from "./vision-evidence.ts";
 
 /** Propose only a current DOM identity; pixel coordinates never enter dispatch or locks. */
 export async function resolveJevVision(
@@ -21,7 +17,6 @@ export async function resolveJevVision(
   step: Step,
   _prior: StepExecution,
   ctx: ResolveContext,
-  shared?: { evidence?: JevVisualEvidence },
 ): Promise<StepExecution> {
   rt.begin(step.id);
   const bounded = <T>(operation: () => Promise<T>) =>
@@ -38,26 +33,10 @@ export async function resolveJevVision(
     if (!packet.length) return fail("jev_no_candidates");
     const refs = packet.map((c) => gathered.ranked[c.index]?.ref);
     if (refs.some((ref) => !ref)) return fail("jev_transform_unknown");
-    let evidence = shared?.evidence;
-    if (evidence) {
-      try {
-        validateVisualEvidence(evidence, refs as string[]);
-        if (
-          !ctx.driver.validateJevEvidence ||
-          !(await bounded(() => ctx.driver.validateJevEvidence!(evidence!)))
-        )
-          evidence = undefined;
-      } catch {
-        evidence = undefined;
-      }
-    }
-    if (!evidence) {
-      rt.budget.noteScreenshot();
-      evidence = await bounded(() =>
-        captureVisualEvidence(ctx.driver, refs as string[], rt.deps.redactor),
-      );
-      if (shared) shared.evidence = evidence;
-    }
+    rt.budget.noteScreenshot();
+    const evidence = await bounded(() =>
+      captureVisualEvidence(ctx.driver, refs as string[], rt.deps.redactor),
+    );
     if (evidence.url !== gathered.signatureBasis.url) return fail("jev_snapshot_stale");
     const request = textChoiceRequest(
       rt.policy.model,

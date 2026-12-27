@@ -123,8 +123,9 @@ export class LockSession {
 
   private readonly composed: ComposedLock;
   private readonly root: TrackedLock;
-  /** Imported locks by namespace. Their recorded `source` text is not unique. */
-  private readonly imports = new Map<string, TrackedLock>();
+  private readonly imported: TrackedLock[];
+  /** The lock each composed entry came from. Neither `source` nor the namespace is unique. */
+  private readonly owners = new Map<ComposedEntry, TrackedLock>();
   private readonly mode: LockWriteMode;
   private readonly inferStrategy: (selector: string) => Strategy | null;
   private readonly now: (() => number) | undefined;
@@ -151,15 +152,15 @@ export class LockSession {
     this.fs = options.fs;
     this.namespaceFor = options.hookOptions?.namespaceFor;
     this.root = root;
+    this.imported = imported.map(({ tracked }) => tracked);
 
-    const importedLocks: ImportedLock[] = [];
-    for (const { tracked, namespace } of imported) {
-      // The first import owns a repeated namespace, as in `composeLocks`.
-      if (!this.imports.has(namespace)) this.imports.set(namespace, tracked);
-      importedLocks.push({ namespace, lock: tracked.lock });
-    }
-
-    this.composed = composeLocks(root.lock, importedLocks);
+    this.composed = composeLocks(
+      root.lock,
+      imported.map(({ tracked, namespace }): ImportedLock => ({ namespace, lock: tracked.lock })),
+    );
+    for (const { tracked } of imported)
+      for (const entry of this.composed.entries)
+        if (tracked.lock.targets.includes(entry.target)) this.owners.set(entry, tracked);
     this.hook = createLockHook(this.composed, options.hookOptions ?? {});
   }
 
@@ -272,7 +273,7 @@ export class LockSession {
   async flush(): Promise<string[]> {
     if (this.mode !== "auto") return [];
     const written: string[] = [];
-    for (const tracked of [this.root, ...this.imports.values()]) {
+    for (const tracked of new Set([this.root, ...this.imported])) {
       if (!tracked.dirty) continue;
       await writeLockFile(tracked.path, tracked.lock, this.fs);
       tracked.dirty = false;
@@ -282,15 +283,12 @@ export class LockSession {
   }
 
   /**
-   * Fold `target` into the in-memory lock it belongs to. Routes by the composed entry's
-   * provenance when known; an unknown step (a first-learn) lands in the root flow's lock. Marks
+   * Fold `target` into the in-memory lock it belongs to. Routes to the lock the
+   * composed entry came from; an unknown step (a first-learn) lands in the root flow's lock. Marks
    * the affected lock dirty.
    */
   private applyTarget(entry: ComposedEntry | undefined, target: LockTarget): void {
-    const tracked =
-      entry && !entry.provenance.isRoot
-        ? (this.imports.get(entry.provenance.namespace) ?? this.root)
-        : this.root;
+    const tracked = (entry && this.owners.get(entry)) ?? this.root;
     upsertTarget(tracked.lock, target);
     tracked.dirty = true;
     // Keep the composed view consistent so a later lookup of the same step reflects the heal

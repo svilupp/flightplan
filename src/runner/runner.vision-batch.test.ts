@@ -609,6 +609,28 @@ ${(index === 0 ? options.first : options.second) ?? ""}`,
     ]);
   });
 
+  test("a browser lost after three clicks still reports the third click", async () => {
+    const toml = `${flow()}\n[[steps]]\nid = "again"\ndo = "click"\ntarget = "pencil icon"\ntier_hint = "vision"\neffect = "idempotent"\n`;
+    const { result, clicked } = await runTwo({
+      toml,
+      responses: [{ output: { picks: ["trash", "edit", "again"].map(pick) } }],
+      click: (d, index) => {
+        if (index === 2)
+          d.setDialogPolicy = () => {
+            throw new Error("browser lost");
+          };
+        return makeSuccessBatch(index === 0 ? "ref:e1" : "ref:e2");
+      },
+    });
+    expect(clicked).toHaveLength(3);
+    expect(result.summary.verdict).not.toBe("passed");
+    expect(result.summary.steps.map((s) => [s.stepId, s.dispatchState])).toEqual([
+      ["trash", "dispatched"],
+      ["edit", "dispatched"],
+      ["again", "dispatched"],
+    ]);
+  });
+
   test("a browser lost after both clicks still reports the second click", async () => {
     const { result } = await runTwo({
       click: (d, index) => {

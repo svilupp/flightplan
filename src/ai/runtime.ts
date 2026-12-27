@@ -198,25 +198,8 @@ export function createAiRuntime(deps: AiRuntimeDeps): AiRuntime {
 
   if (jev && profile?.profile === "visual") {
     hooks.resolveL3 = (step, prior, ctx) => resolveJevVision(jev, step, prior, ctx);
-    // Each action may invalidate the previous frame. Keep mapping and budgets explicit;
-    // shared-frame optimization awaits geometry fixture evidence.
-    hooks.resolveBatchL3 = async (steps, ctx) => {
-      const results = [];
-      const shared = {};
-      for (const step of steps) {
-        const result = await resolveJevVision(
-          jev,
-          step,
-          { ok: false, tier: "L2", candidates: [], escalate: true },
-          ctx,
-          shared,
-        );
-        results.push(result);
-        // Later steps resolve on their own turn, if the run gets there.
-        if (!result.ok) break;
-      }
-      return results;
-    };
+    // Each JEV pick needs its own model call, and no model call may follow an unrecorded action.
+    delete hooks.resolveBatchL3;
   }
 
   // The L5 path-repair planner (PLAN_v003 v003-6), bound to the runtime slice. Present only when

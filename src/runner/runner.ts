@@ -1794,7 +1794,22 @@ function visionBatchRunLength(steps: Step[], start: number): number {
  * the global `max_steps` budget is the ultimate backstop (every step attempt, including re-entries,
  * counts against it). With no `on_fail` anywhere the loop walks 0..N-1 exactly as before.
  */
-async function executeSteps(
+async function executeSteps(...args: ExecuteStepsArgs): Promise<void> {
+  const [steps, , , , , , state] = args;
+  const batchResults = new Map<string, LadderResult>();
+  try {
+    await runStepLoop(batchResults, ...args);
+  } finally {
+    // The run stopped before these steps' turns, but the batch had already acted on them.
+    for (const [id, { execution }] of batchResults) {
+      const step = steps.find((s) => s.id === id);
+      if (step && mayHaveDispatched(execution.dispatchState))
+        recordStepSummary(state, step, execution.ok, "L3", execution.error, false, 0, execution);
+    }
+  }
+}
+
+type ExecuteStepsArgs = [
   steps: Step[],
   driver: Driver,
   ladder: ReturnType<typeof createLadder>,
@@ -1806,6 +1821,23 @@ async function executeSteps(
   runtime: AiRuntime | undefined,
   maxSteps: number | undefined,
   services: RunServices,
+];
+
+async function runStepLoop(
+  batchResults: Map<string, LadderResult>,
+  ...[
+    steps,
+    driver,
+    ladder,
+    writers,
+    assertCtx,
+    clock,
+    state,
+    session,
+    runtime,
+    maxSteps,
+    services,
+  ]: ExecuteStepsArgs
 ): Promise<void> {
   // Jump table: step id → index. Ids are unique (enforced by the linter); on a duplicate the first
   // wins (matches steps/unique-ids' first-seen attribution). Absent-id steps are simply not targets.
@@ -1817,12 +1849,11 @@ async function executeSteps(
   // failing step's `on_fail.max` so a self-retry / recovery loop can never spin forever.
   const reentries = new Map<string, number>();
   const protectedDispatches = new Set<Step>();
-  // Vision batching (PLAN_v003 §4 v003-3): pre-resolved `LadderResult`s keyed by step id, populated
+  // Vision batching (PLAN_v003 §4 v003-3): `batchResults` holds pre-resolved `LadderResult`s keyed by step id, populated
   // ONCE when the loop first reaches the head of a ≥2-step same-page vision batch (the shared
   // screenshot + vision call + acts all happen there). Each entry is consumed (deleted) when its
   // step runs, so an `on_fail` jump BACK into a batched step re-resolves it freshly against the now-
   // changed page rather than replaying a stale pre-resolved pick. Empty when no step is vision-hinted.
-  const batchResults = new Map<string, LadderResult>();
 
   // L5 path-repair (PLAN_v003 v003-6): a bounded, redaction-safe recent-action history handed to the
   // planner as context, and a set of divergences already repaired (so a re-detected divergence on
@@ -2410,6 +2441,7 @@ async function executeSteps(
 
       cursor += 1;
     } catch (err) {
+      batchResults.delete(step.id); // this step is recorded below
       if (err instanceof InvalidSelectorError) {
         const detail = services.redactor.redactText(`invalid selector: ${err.message}`);
         const dispatchState =
