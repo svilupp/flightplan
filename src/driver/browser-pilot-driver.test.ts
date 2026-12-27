@@ -319,6 +319,89 @@ test.each(["wanted", "other"])(
   },
 );
 
+test("teardown closes undeclared popups of an owned tab, children first, and nothing else", async () => {
+  const closed: string[] = [];
+  const driver = new BrowserPilotDriver();
+  const targetInfos = [
+    { targetId: "grandchild", openerId: "popup", type: "page" },
+    { targetId: "popup", openerId: "owned", type: "page" },
+    { targetId: "owned", type: "page" },
+    { targetId: "user", type: "page" },
+    { targetId: "user-popup", openerId: "user", type: "page" },
+  ];
+  const browser = {
+    cdpClient: {
+      send: async (method: string, args: { targetId?: string }) => {
+        if (method === "Target.closeTarget" && args.targetId) closed.push(args.targetId);
+        return { targetInfos };
+      },
+    },
+    disconnect: async () => {},
+  };
+  seedDriver(driver, browser, testPage("owned", {}));
+  Object.assign(driver, {
+    connection: { kind: "attach", foreground: false, openedTargetIds: ["owned"] },
+  });
+  await driver.teardown();
+  expect(closed).toEqual(["grandchild", "popup", "owned"]);
+});
+
+test("batch settles navigation automatically unless the step says otherwise", async () => {
+  let sent: Step[] = [];
+  const driver = new BrowserPilotDriver();
+  seedDriver(driver, {}, {
+    getCurrentFrame: () => null,
+    batch: async (steps: Step[]) => {
+      sent = steps;
+      return { success: true, totalDurationMs: 0, steps: [] };
+    },
+  } as unknown as Page);
+  await driver.batch([
+    { action: "click", selector: "#next" },
+    { action: "submit", selector: "#form" },
+    { action: "click", selector: "#toggle", waitForNavigation: false },
+    { action: "fill", selector: "#name", value: "Ada" },
+  ]);
+  expect(sent.map((step) => step.waitForNavigation)).toEqual(["auto", "auto", false, undefined]);
+});
+
+test("goto after a frame switch returns the driver to the main page", async () => {
+  let selected: string | null = null;
+  let generation = 0;
+  let switches = 0;
+  const batches: Array<string | null> = [];
+  const driver = new BrowserPilotDriver();
+  seedDriver(driver, {}, {
+    cdpClient: { sessionId: "page" },
+    get documentGeneration() {
+      return generation;
+    },
+    getCurrentFrame: () => selected,
+    networkFrame: () => ({ frameId: selected ? "child" : "main", sessionId: "page" }),
+    switchToFrame: async (selector: string) => {
+      switches++;
+      selected = selector;
+      return true;
+    },
+    // Browser Pilot drops its own frame selection when the document changes.
+    goto: async () => {
+      selected = null;
+      generation++;
+    },
+    batch: async () => {
+      batches.push(selected);
+      return { success: true, totalDurationMs: 0, steps: [] };
+    },
+  } as unknown as Page);
+  expect(await driver.switchToFrame("#frame")).toBe(true);
+  expect(driver.currentFrame()).toBe("#frame");
+  await driver.goto("https://example.test/next", { waitForNavigation: false });
+  expect(driver.currentFrame()).toBeNull();
+  await driver.batch([{ action: "click", selector: "#save" }]);
+  expect(batches).toEqual([null]);
+  expect(switches).toBe(1);
+});
+
 describe("BrowserPilotDriver popup integration", () => {
   test("passes opener and target filters, then switches to the pinned popup once", async () => {
     const driver = new BrowserPilotDriver();
@@ -730,7 +813,7 @@ interface CdpSendCall {
   params?: Record<string, unknown>;
 }
 
-function cookieCdpPage(url: string, targetId = "cookie-target") {
+function cookieCdpPage(url: string, targetId = "cookie-target", order: string[] = []) {
   let cookies: FakeCdpCookie[] = [];
   const headerCalls: Record<string, string>[] = [];
   const cookieCalls: Record<string, unknown>[] = [];
@@ -743,6 +826,7 @@ function cookieCdpPage(url: string, targetId = "cookie-target") {
     },
     setCookie: async (options: Record<string, unknown>) => {
       cookieCalls.push(options);
+      order.push("literal");
       return true;
     },
     __sendLog: sendLog,
@@ -757,6 +841,7 @@ function cookieCdpPage(url: string, targetId = "cookie-target") {
           case "Storage.getCookies":
             return { cookies };
           case "Storage.setCookies": {
+            order.push("snapshot");
             const incoming = (params?.cookies ?? []) as Array<Record<string, unknown>>;
             cookies = incoming.map((c) => ({
               name: c.name as string,
@@ -848,7 +933,8 @@ describe("BrowserPilotDriver saveAuthState + applyAuth cookie_file (real browser
     //    applies a literal `[[cookies]]` entry — the snapshot restore must happen first, so a
     //    literal cookie for the same name still lands (and would win on read, per real cookie
     //    jar semantics: last write wins for an identical name/domain/path).
-    const restorePage = cookieCdpPage("https://example.test/");
+    const order: string[] = [];
+    const restorePage = cookieCdpPage("https://example.test/", undefined, order);
     const driver2 = new BrowserPilotDriver();
     seedDriverPage(driver2, restorePage.page);
     await driver2.applyAuth(
@@ -862,6 +948,7 @@ describe("BrowserPilotDriver saveAuthState + applyAuth cookie_file (real browser
 
     // The restore path goes through bp's restoreCookieState -> Storage.setCookies (observed via
     // the CDP fake), and happens before the literal-cookie setCookie call.
+    expect(order).toEqual(["snapshot", "literal"]);
     const sendCalls = getSendLog(restorePage.page);
     const restoreIndex = sendCalls.findIndex((c) => c.method === "Storage.setCookies");
     expect(restoreIndex).toBeGreaterThanOrEqual(0);
@@ -938,7 +1025,7 @@ describe("BrowserPilotDriver saveAuthState + applyAuth cookie_file (real browser
 
   test("garbage-JSON snapshot + cookie_save=true throws a wrapped error naming the file, with CookieStateError as cause", async () => {
     const filePath = join(dir, "garbage.json");
-    await writeFile(filePath, "{ not valid json", "utf8");
+    await writeFile(filePath, '{"cookies":[{"value":"cookie-canary"} not valid json', "utf8");
     const driver = new BrowserPilotDriver();
     const page = cookieCdpPage("https://example.test/");
     seedDriverPage(driver, page.page);
@@ -956,6 +1043,7 @@ describe("BrowserPilotDriver saveAuthState + applyAuth cookie_file (real browser
     expect(err.message).toContain(filePath);
     expect(err.message).toContain("[config.auth] saved auth state at");
     expect(err.cause).toBeInstanceOf(CookieStateError);
+    expect(`${err.message} ${(err.cause as Error).message}`).not.toContain("cookie-canary");
   });
 
   test("paths.flowDir resolves a relative cookie_file", async () => {
@@ -985,21 +1073,6 @@ describe("BrowserPilotDriver saveAuthState + applyAuth cookie_file (real browser
     await driver.applyAuth({ cookie_file: join("nested", "auth.json") }, {}, { flowDir: dir });
     const sendCalls = getSendLog(restorePage.page);
     expect(sendCalls.some((c) => c.method === "Storage.setCookies")).toBe(true);
-  });
-
-  test("a thrown auth error never contains cookie values", async () => {
-    const missingPath = join(dir, "missing.json");
-    const driver = new BrowserPilotDriver();
-    const page = cookieCdpPage("https://example.test/");
-    seedDriverPage(driver, page.page);
-    let message = "";
-    try {
-      await driver.applyAuth({ cookie_file: missingPath }, {});
-    } catch (err) {
-      message = err instanceof Error ? err.message : String(err);
-    }
-    expect(message).not.toContain("snapshot-value");
-    expect(message).not.toContain("literal-value");
   });
 
   test("applyAuth without cookie_file behaves exactly as before (no CDP cookie-state calls)", async () => {

@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { renderRecipeFixture } from "../../examples/fixtures/recipes.ts";
 import { BrowserPilotDriver } from "./browser-pilot-driver.ts";
+import { DEFAULT_CHROME_FLAGS } from "./connect-resolution.ts";
 import type { ExtractionSpec } from "./extract.ts";
 
 const enabled = process.env.FLIGHTPLAN_RECIPE_BROWSER === "1";
@@ -27,7 +28,7 @@ afterEach(async () => {
 });
 afterAll(async () => {
   await driver?.teardown();
-  await server?.stop();
+  await server?.stop(true);
 });
 const spec: ExtractionSpec = {
   selector: ".product",
@@ -134,7 +135,7 @@ browserTest(
     const { runFlow } = await import("../runner/runner.ts");
     const { resolveConfigWithDefaults } = await import("../config/resolve.ts");
     const chrome = await launch({
-      chromeFlags: ["--headless=new", "--no-first-run", "--disable-save-password-bubble"],
+      chromeFlags: [...DEFAULT_CHROME_FLAGS],
     });
     const owner = new BrowserPilotDriver();
     const folder = await mkdtemp(join(tmpdir(), "fp-recipe-browser-run-"));

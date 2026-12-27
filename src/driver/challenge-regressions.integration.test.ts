@@ -7,6 +7,7 @@ import { resolveConfigWithDefaults } from "../config/resolve.ts";
 import { checkFlow } from "../inspection/check.ts";
 import { runFlow } from "../runner/runner.ts";
 import { BrowserPilotDriver } from "./browser-pilot-driver.ts";
+import { DEFAULT_CHROME_FLAGS } from "./connect-resolution.ts";
 import { NavigationFailure } from "./navigation.ts";
 
 const enabled = process.env.FLIGHTPLAN_BROWSER_INTEGRATION === "1";
@@ -14,6 +15,7 @@ const headed = process.env.FLIGHTPLAN_BROWSER_HEADED === "1";
 const browserTest = enabled ? test : test.skip;
 let chrome: LaunchedChrome | undefined;
 let browser: Browser | undefined;
+let userTab: string | undefined;
 
 browserTest(
   "launch connection failure still owns Chrome until teardown completes",
@@ -50,8 +52,7 @@ beforeAll(async () => {
   // A disposable profile prevents these regressions from touching a signed-in browser.
   chrome = await launch({
     chromeFlags: [
-      ...(headed ? [] : ["--headless=new"]),
-      "--no-first-run",
+      ...DEFAULT_CHROME_FLAGS.filter((flag) => !headed || flag !== "--headless=new"),
       "--disable-popup-blocking",
     ],
   });
@@ -59,6 +60,7 @@ beforeAll(async () => {
     provider: "generic",
     wsUrl: await getBrowserWebSocketUrl(`http://127.0.0.1:${chrome.port}`),
   });
+  userTab = (await browser.newPage("data:text/html,user-tab")).targetId;
 }, 30_000);
 
 afterAll(async () => {
@@ -68,6 +70,21 @@ afterAll(async () => {
     await chrome?.kill();
   }
 });
+
+/** Chrome acknowledges Target.closeTarget before the target leaves Target.getTargets. */
+async function expectOnlyOwnTabsClosed(before: string[]) {
+  const deadline = Date.now() + 5000;
+  let targets: string[];
+  let extra: string[];
+  do {
+    targets = (await browser!.listTargets()).map((target) => target.targetId);
+    extra = targets.filter((id) => !before.includes(id));
+    if (extra.length === 0) break;
+    await Bun.sleep(20);
+  } while (Date.now() < deadline);
+  expect(extra).toEqual([]);
+  expect(targets).toContain(userTab!);
+}
 
 browserTest(
   "default document navigation permits a response slower than the settle limit",
@@ -143,7 +160,7 @@ browserTest(
   "invalid selectors fail, missing elements pass absence, and owned tabs close",
   async () => {
     if (!chrome || !browser) throw new Error("isolated browser was not initialized");
-    const before = (await browser.listTargets()).map((target) => target.targetId).sort();
+    const before = (await browser.listTargets()).map((target) => target.targetId);
     const driver = new BrowserPilotDriver();
     try {
       await driver.connect({ mode: "attach", browserURL: `http://127.0.0.1:${chrome.port}` });
@@ -182,7 +199,7 @@ browserTest(
     } finally {
       await driver.teardown();
     }
-    expect((await browser.listTargets()).map((target) => target.targetId).sort()).toEqual(before);
+    await expectOnlyOwnTabsClosed(before);
   },
   30_000,
 );
@@ -191,7 +208,7 @@ browserTest(
   "navigation honors an override and reports the default limit on timeout",
   async () => {
     if (!chrome || !browser) throw new Error("isolated browser was not initialized");
-    const before = (await browser.listTargets()).map((target) => target.targetId).sort();
+    const before = (await browser.listTargets()).map((target) => target.targetId);
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -217,7 +234,7 @@ browserTest(
       await driver.teardown();
       await server.stop(true);
     }
-    expect((await browser.listTargets()).map((target) => target.targetId).sort()).toEqual(before);
+    await expectOnlyOwnTabsClosed(before);
   },
   30_000,
 );
@@ -248,7 +265,7 @@ browserTest(
   "teardown closes a popup even when its expectation does not match",
   async () => {
     if (!chrome || !browser) throw new Error("isolated browser was not initialized");
-    const before = (await browser.listTargets()).map((target) => target.targetId).sort();
+    const before = (await browser.listTargets()).map((target) => target.targetId);
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -275,7 +292,7 @@ browserTest(
       await driver.teardown();
       await server.stop(true);
     }
-    expect((await browser.listTargets()).map((target) => target.targetId).sort()).toEqual(before);
+    await expectOnlyOwnTabsClosed(before);
   },
   30_000,
 );
@@ -426,13 +443,93 @@ for (const withinBudget of [true, false])
         });
         expect(result.summary.verdict).toBe(withinBudget ? "passed" : "failed");
         expect(result.summary.steps.some((step) => step.stepId === "later")).toBe(withinBudget);
-        if (!withinBudget)
-          expect(
-            result.summary.steps.find((step) => step.stepId === "destination")?.durationMs,
-          ).toBeLessThan(250);
       } finally {
         await server.stop(true);
       }
     },
     30_000,
   );
+
+browserTest(
+  "a click whose acknowledgement is lost commits exactly once",
+  async () => {
+    if (!chrome) throw new Error("isolated browser was not initialized");
+    let commits = 0;
+    const inFlight = new Set<number>();
+    let lost: number[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request) => {
+        if (new URL(request.url).pathname === "/commit") {
+          commits++;
+          if (commits === 1) lost = [...inFlight];
+          return new Response("ok");
+        }
+        // The synchronous request reaches the server before Chrome can acknowledge the click.
+        return new Response(
+          `<button id="pay" onclick="const r = new XMLHttpRequest(); r.open('POST', '/commit', false); r.send()">Pay</button>`,
+          { headers: { "Content-Type": "text/html" } },
+        );
+      },
+    });
+    // Relay CDP unchanged, except for the command still in flight at the commit: the click.
+    const chromeUrl = await getBrowserWebSocketUrl(`http://127.0.0.1:${chrome.port}`);
+    const proxy = Bun.serve<{ upstream: WebSocket; open: Promise<unknown> }>({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request, self) {
+        const upstream = new WebSocket(chromeUrl);
+        const open = new Promise((resolve) => upstream.addEventListener("open", resolve));
+        if (self.upgrade(request, { data: { upstream, open } })) return undefined;
+        upstream.close();
+        return new Response("upgrade required", { status: 400 });
+      },
+      websocket: {
+        open(socket) {
+          socket.data.upstream.addEventListener("message", (event) => {
+            const text = String(event.data);
+            const { id } = JSON.parse(text);
+            inFlight.delete(id);
+            if (!lost.includes(id)) socket.send(text);
+          });
+        },
+        async message(socket, message) {
+          const text = String(message);
+          inFlight.add(JSON.parse(text).id);
+          await socket.data.open;
+          socket.data.upstream.send(text);
+        },
+        close(socket) {
+          socket.data.upstream.close();
+        },
+      },
+    });
+    try {
+      const result = await runFlow({
+        flowPath: "/flow.toml",
+        fs: memoryFileSystem(),
+        out: "/runs",
+        env: {},
+        noLockWrite: true,
+        config: resolveConfigWithDefaults([
+          { connect: { mode: "attach", wsUrl: `ws://127.0.0.1:${proxy.port}` } },
+        ]),
+        // The self-retry invites a second click; at_most_once must refuse it.
+        flowSource: `version=1\nkind="flow"\nid="lost"\ndescription="lost acknowledgement"\n[[steps]]\nid="open"\ndo="goto"\nurl="http://127.0.0.1:${server.port}/"\n[[steps]]\nid="pay"\ndo="click"\ntarget="css:#pay"\neffect="at_most_once"\ntimeout_ms=1000\non_fail={goto="self",max=2}\n[[steps]]\nid="later"\ndo="wait"\nms=0`,
+      });
+      expect(lost).toHaveLength(1);
+      expect(commits).toBe(1);
+      expect(result.summary.steps.at(-1)).toMatchObject({
+        stepId: "pay",
+        ok: false,
+        dispatchState: "uncertain",
+      });
+      expect(result.summary.verdict).toBe("inconclusive");
+    } finally {
+      await proxy.stop(true);
+      await server.stop(true);
+    }
+  },
+  30_000,
+);

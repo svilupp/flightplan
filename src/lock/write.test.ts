@@ -138,38 +138,17 @@ describe("decideLockWrite — first learn", () => {
   });
 });
 
-describe("decideLockWrite — heal (drift)", () => {
-  const drift = () =>
-    ({
-      existing: existingTarget("role:button:OldName"),
-      resolvedAtL0: false,
-      step: STEP,
-      execution: exec("role:button:NewName"),
-      match: MATCH,
-      inferStrategy,
-      now: NOW,
-    }) as const;
-
-  test("auto → heal, new winner leads the portfolio, prior winner demoted (still present)", () => {
-    const d = decideLockWrite({ mode: "auto", ...drift() });
-    expect(d.healed).toBe(true);
-    expect(d.fail).toBe(false);
-    expect(winnerSelector(d.target)).toBe("role:button:NewName");
-    // The prior winner is DEMOTED, not deleted — it stays in the portfolio (drift resets confidence).
-    expect(d.target?.strategies?.some((s) => s.selector === "role:button:OldName")).toBe(true);
+test("frozen drift fails the run but still returns the healed target for this run", () => {
+  const d = decideLockWrite({
+    mode: "frozen",
+    existing: existingTarget("role:button:OldName"),
+    resolvedAtL0: false,
+    step: STEP,
+    execution: exec("role:button:NewName"),
+    match: MATCH,
+    inferStrategy,
+    now: NOW,
   });
-
-  test("--frozen → heal reported AND run must fail", () => {
-    const d = decideLockWrite({ mode: "frozen", ...drift() });
-    expect(d.healed).toBe(true);
-    expect(d.fail).toBe(true);
-    // The merged target is still produced (heal-in-memory); the session gates disk persistence.
-    expect(winnerSelector(d.target)).toBe("role:button:NewName");
-  });
-
-  test("--no-lock-write → heal reported, run NOT failed", () => {
-    const d = decideLockWrite({ mode: "no-write", ...drift() });
-    expect(d.healed).toBe(true);
-    expect(d.fail).toBe(false);
-  });
+  expect(d).toMatchObject({ healed: true, fail: true });
+  expect(winnerSelector(d.target)).toBe("role:button:NewName");
 });

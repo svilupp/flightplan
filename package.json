@@ -76,6 +76,7 @@
     "format": "biome format --write .",
     "typecheck": "bun run scripts/check.ts typecheck",
     "test": "bun run scripts/check.ts test",
+    "test:browser": "sh scripts/test-browser.sh",
     "test:package": "node scripts/package-smoke.mjs"
   },
   "dependencies": {

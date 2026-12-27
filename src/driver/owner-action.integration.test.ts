@@ -8,6 +8,7 @@ import { resolveConfigWithDefaults } from "../config/index.ts";
 import type { ActionGuardOptions } from "../guard/types.ts";
 import { runFlow } from "../runner/runner.ts";
 import { BrowserPilotDriver } from "./browser-pilot-driver.ts";
+import { DEFAULT_CHROME_FLAGS } from "./connect-resolution.ts";
 import { nativeNamedSessionBorrower } from "./named-session.ts";
 import {
   nativeOwnerActionDriverFactory,
@@ -44,12 +45,7 @@ ownerTest(
     let chrome: Awaited<ReturnType<typeof launch>> | undefined;
     try {
       chrome = await launch({
-        chromeFlags: [
-          "--headless=new",
-          "--disable-gpu",
-          "--no-first-run",
-          "--no-default-browser-check",
-        ],
+        chromeFlags: [...DEFAULT_CHROME_FLAGS],
       });
       const endpointInfo = (await fetch(`http://127.0.0.1:${chrome.port}/json/version`).then(
         (response) => response.json(),

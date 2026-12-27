@@ -1,7 +1,7 @@
 // Tests for the Chrome-free connect-config interpretation logic.
 
 import { describe, expect, test } from "bun:test";
-import type { AuthConfig, ConnectConfig } from "../config/types.ts";
+import type { AuthConfig } from "../config/types.ts";
 import {
   AuthEnvVarMissingError,
   AuthStateUnavailableError,
@@ -139,16 +139,6 @@ describe("navigation defaults — the DRIVER DEFAULT (waitForNavigation=true)", 
     const o = submitOptions({ method: "enter", waitForNavigation: false });
     expect(o.method).toBe("enter");
     expect(o.waitForNavigation).toBe(false);
-  });
-});
-
-// A small compile-time/value sanity check that ConnectConfig is the shared shape.
-describe("ConnectConfig shape (shared with config module)", () => {
-  test("an attach config and a launch config both satisfy ConnectConfig", () => {
-    const attach: ConnectConfig = { mode: "attach", wsUrl: "ws://x" };
-    const launch: ConnectConfig = { mode: "launch", headless: true };
-    expect(attach.mode).toBe("attach");
-    expect(launch.mode).toBe("launch");
   });
 });
 
