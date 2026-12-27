@@ -52,17 +52,25 @@ const rolePhrase = new RegExp(
   `(?:^| )(${Object.keys(roles).join("|")})(?=$| (?:${qualifierWords}) )`,
   "g",
 );
-const qualifier = new RegExp(`^(${qualifierWords}) (.+)$`);
-const nextQualifier = new RegExp(` (?:${qualifierWords}) `);
+const locationWord = /^(?:in|inside|on|at|within|next|near|under|above|below|after|before)$/;
 const containers = new Set(["row", "layouttablerow", "listitem", "article"]);
 
+function tokens(value: string): string[] {
+  return value.normalize("NFKC").match(/[\p{L}\p{M}\p{N}]+|[\p{S}#]+|-(?![\p{L}\p{M}])/gu) ?? [];
+}
+
 function words(value: string): string[] {
-  return (
-    value
-      .normalize("NFKC")
-      .toLowerCase()
-      .match(/[\p{L}\p{M}\p{N}]+|[\p{S}#]+|-(?![\p{L}\p{M}])/gu) ?? []
-  );
+  return tokens(value.toLowerCase());
+}
+
+/** Proper names after "for" or "of" pick the record. Generic nouns only describe it. */
+function subjectNames([first, ...rest]: string[]): string[] {
+  if (first !== "for" && first !== "of") return [];
+  const end = rest.findIndex((word) => locationWord.test(word));
+  return rest
+    .slice(0, end < 0 ? undefined : end)
+    .filter((word) => /^\p{Lu}/u.test(word))
+    .flatMap(words);
 }
 
 function withoutArticle(name: string): string {
@@ -108,12 +116,11 @@ function describeName(target: string | undefined) {
   const expectedRoles = role ? roles[role] : undefined;
   const testId = testIdName(phrase ? fullName.slice(0, phrase.index + phrase[0].length) : fullName);
   const suffix = phrase ? fullName.slice(phrase.index + phrase[0].length).trim() : "";
-  const identifiers = words(suffix).filter((word) => /\p{N}/u.test(word));
-  const subject = qualifier.exec(suffix);
-  const subjectWords =
-    subject?.[2] && (subject[1] === "for" || subject[1] === "of")
-      ? words(withoutArticle(subject[2].split(nextQualifier, 1)[0] ?? ""))
-      : [];
+  const suffixWords = words(suffix);
+  const identifiers = suffixWords.filter((word) => /\p{N}/u.test(word));
+  const subjectWords = suffixWords.length
+    ? subjectNames(tokens(target ?? "").slice(-suffixWords.length))
+    : [];
   return { fullName, name, expectedRoles, testId, identifiers, subjectWords };
 }
 

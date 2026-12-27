@@ -101,7 +101,8 @@ Put durable selectors first and natural-language intent last in a locator list. 
 name fallback needs a unique full accessible name, label, or test ID. It ignores case, ordinary
 punctuation, spacing, and a leading article while preserving meaningful symbols such as `+` and
 `#`. A field can also match by its name attribute. A control in a row, list item
-or article must find target identifiers and subjects in its nearest container. For controls
+or article must find target identifiers, and capitalized names after "for" or "of", in its
+nearest container. For controls
 outside those containers, identifiers can come from the page text or URL.
 
 Flightplan uses exact matching for learned names, such as `role:button:=Save` and `text:=Save`, and

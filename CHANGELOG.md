@@ -6,7 +6,7 @@
 - Retry snapshot navigation conflicts for up to 3 seconds, within assertion deadlines.
 - Read iframe assertions in the selected document and verify its identity after navigation or main-page reads.
 - Allow up to 3 seconds for interrupted-run cleanup.
-- Deterministic targeting requires a unique control name or an authored selector. It preserves meaningful symbols and checks identifiers and subjects in the nearest row, list item or article. Selected frames require authored selectors.
+- Deterministic targeting requires a unique control name or an authored selector. It preserves meaningful symbols and checks identifiers and capitalized names after "for" or "of" in the nearest row, list item or article. Selected frames require authored selectors.
 - Replay checks the bound target and confirmed selectors. Generated name selectors use exact matching and dispatch only the verified ref. A different bound target is a cache miss in frozen runs. Old AI choices with a different control name need to be relearned before frozen replay.
 - Wait within `action_ms` for transient covers. Use an explicit dismiss step when a cover requires input.
 - An uncertain write needs an observed postcondition change to pass. Flightplan retains dispatch evidence if the browser disappears after input.

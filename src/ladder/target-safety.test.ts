@@ -53,6 +53,26 @@ for (const role of ["row", "listitem", "article"] as const) {
   });
 }
 
+for (const [target, row, matched] of [
+  ["the Delete button for Bank of America", "Bank of America", true],
+  ["the Delete button for Bank of America", "Bank of Ireland", false],
+  ["the Delete button for draft D1235", "D1235", true],
+  ["the Delete button for draft D1235", "Draft D1236", false],
+  ["the Delete button for the user Alice in the team list", "Alice", true],
+  ["the Delete button for Alice's account", "Alice", true],
+  ["the Delete button for Alice's account", "Bob", false],
+  ["the Delete button for the newsletter", "Weekly news", true],
+] as const) {
+  test(`"${target}" ${matched ? "matches" : "refuses"} the row "${row}"`, () => {
+    const button = makeInteractiveElement({ ref: "e1", role: "button", name: "Delete" });
+    const snapshot = makeSnapshot({
+      interactiveElements: [button],
+      accessibilityTree: [{ role: "row", children: [{ role: "StaticText", name: row }, button] }],
+    });
+    expect(matchTarget(target, "click", snapshot).matches).toEqual(matched ? [button] : []);
+  });
+}
+
 test("whole names and meaningful symbols survive role and article parsing", () => {
   const pairs = [
     ["button", "Copy link to clipboard"],
