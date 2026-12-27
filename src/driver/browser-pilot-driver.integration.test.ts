@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { type LaunchedChrome, launch } from "chrome-launcher";
 import { runAssertion } from "../assert/engine.ts";
 import { resolveStep } from "../ladder/orchestrator.ts";
 import type { CachedRecipe } from "../ladder/types.ts";
 import { BrowserPilotDriver } from "./browser-pilot-driver.ts";
+import { DEFAULT_CHROME_FLAGS } from "./connect-resolution.ts";
 import type { Page } from "./index.ts";
 
 const runIntegration = process.env.FLIGHTPLAN_BROWSER_INTEGRATION === "1";
@@ -31,6 +33,7 @@ const framePages: Record<string, string> = {
 };
 
 let server: ReturnType<typeof Bun.serve> | undefined;
+let chrome: LaunchedChrome | undefined;
 let driver: BrowserPilotDriver | undefined;
 
 describe("BrowserPilotDriver background automation page", () => {
@@ -45,16 +48,23 @@ describe("BrowserPilotDriver background automation page", () => {
           headers: { "Content-Type": "text/html" },
         }),
     });
+    // Never fall back to localhost:9222, where a developer's own browser may be listening.
+    if (!process.env.FLIGHTPLAN_BROWSER_URL)
+      chrome = await launch({ chromeFlags: [...DEFAULT_CHROME_FLAGS] });
     driver = new BrowserPilotDriver();
     await driver.connect({
       mode: "attach",
-      browserURL: process.env.FLIGHTPLAN_BROWSER_URL ?? "localhost:9222",
+      browserURL: process.env.FLIGHTPLAN_BROWSER_URL || `127.0.0.1:${chrome?.port}`,
     });
   }, 30_000);
 
   afterAll(async () => {
-    await driver?.teardown();
-    await server?.stop(true);
+    try {
+      await driver?.teardown();
+    } finally {
+      await chrome?.kill();
+      await server?.stop(true);
+    }
   });
 
   integrationTest("a presentational row keeps identifiers local", async () => {

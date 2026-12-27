@@ -123,29 +123,22 @@ describe("capturePageSignature", () => {
     expect(textModeCall).toBe(false);
   });
 
-  test("sources the struct component from mode:'structure'", async () => {
-    const driver = new MockDriver().setStructureSignature("/p|STRUCT");
-    const snapshot = makeSnapshot({
-      url: "http://h/p",
-      accessibilityTree: [{ role: "link", ref: "n1", name: "Home" }],
-    });
-    const { sig } = await capturePageSignature(driver, snapshot);
-    const expectedText = computeMaskedTextHash(snapshot);
-    expect(splitMatchSignature(sig)).toEqual({ text: expectedText, struct: "/p|STRUCT" });
-    // And the driver was actually asked for the structure mode.
-    const structCall = driver
-      .callsTo("captureStateSignature")
-      .some((c) => (c.args[0] as { mode?: string } | undefined)?.mode === "structure");
-    expect(structCall).toBe(true);
-  });
-
   test("ignore_regions are threaded into BOTH the masked-text hash and the struct maskSelectors", async () => {
     const driver = new MockDriver().setStructureSignature("/p|STRUCT");
-    const snapshot = makeSnapshot({
-      url: "http://h/p",
-      accessibilityTree: [{ role: "button", ref: "n1", name: "Save" }],
-    });
-    await capturePageSignature(driver, snapshot, { ignoreRegions: ["#feed", "role:timer"] });
+    const cache = { ignoreRegions: ["#feed", "timer"] };
+    const sigWith = async (feed: string, button = "Save") => {
+      const snapshot = makeSnapshot({
+        url: "http://h/p",
+        accessibilityTree: [
+          { role: "button", ref: "n1", name: button },
+          { role: "region", ref: "n2", name: feed, properties: { id: "feed" } },
+        ],
+      });
+      return (await capturePageSignature(driver, snapshot, cache)).sig;
+    };
+    const baseline = await sigWith("Opening soon");
+    expect(await sigWith("Closed")).toBe(baseline);
+    expect(await sigWith("Closed", "Send")).not.toBe(baseline);
     // The struct call carried the ignore_regions as maskSelectors.
     const structCall = driver
       .callsTo("captureStateSignature")
@@ -153,7 +146,7 @@ describe("capturePageSignature", () => {
     expect(structCall).toBeDefined();
     expect((structCall!.args[0] as { maskSelectors?: string[] }).maskSelectors).toEqual([
       "#feed",
-      "role:timer",
+      "timer",
     ]);
   });
 });

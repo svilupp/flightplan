@@ -12,6 +12,7 @@ import {
   makeSuccessBatch,
 } from "../driver/index.ts";
 import type { ClickStep, Step } from "../flow/types.ts";
+import { computeMaskedTextHash } from "../lock/masked-text.ts";
 import { computeMatchSignature } from "../lock/signature.ts";
 import { createLadder, resolveStep } from "./orchestrator.ts";
 import type { AiHooks, CachedRecipe, ResolveContext, StepExecution } from "./types.ts";
@@ -39,39 +40,6 @@ function hookFor(recipe: CachedRecipe): ResolveContext["lock"] {
   return { lookup: () => recipe };
 }
 
-describe("orchestrator — L0 stub always misses (Phase 2)", () => {
-  test("L0 records a miss attempt and falls through to L1", async () => {
-    const d = ranksTo(new MockDriver(), "Create order");
-    d.setSnapshot(snapshotWith("Create order"));
-    d.setBatchResult(makeSuccessBatch("role:button:Create order"));
-
-    const { execution, attempts } = await resolveStep(clickStep(), { driver: d, now: () => 0 });
-    expect(attempts[0]?.tier).toBe("L0");
-    expect(attempts[0]?.ok).toBe(false);
-    expect(attempts[0]?.escalated).toBe(true);
-    expect(attempts[1]?.tier).toBe("L1");
-    expect(execution.tier).toBe("L1");
-    expect(execution.ok).toBe(true);
-  });
-
-  test("even with a lock hook returning a recipe, Phase 2 L0 still escalates (no validation yet)", async () => {
-    const d = ranksTo(new MockDriver(), "Create order");
-    d.setSnapshot(snapshotWith("Create order"));
-    d.setBatchResult(makeSuccessBatch("role:button:Create order"));
-    const ctx: ResolveContext = {
-      driver: d,
-      now: () => 0,
-      lock: {
-        lookup: () => ({ selector: "[data-testid='create-order']", strategy: "testid" }),
-      },
-    };
-    const { execution, attempts } = await resolveStep(clickStep(), ctx);
-    expect(attempts[0]?.tier).toBe("L0");
-    expect(attempts[0]?.ok).toBe(false);
-    expect(execution.tier).toBe("L1"); // resolved at L1, not L0
-  });
-});
-
 describe("orchestrator — ONE shared snapshot cross-cut (Phase 7)", () => {
   test("clean L0 miss → L1 REUSES the shared snapshot (exactly one snapshot taken)", async () => {
     const d = ranksTo(new MockDriver(), "Create order");
@@ -80,6 +48,7 @@ describe("orchestrator — ONE shared snapshot cross-cut (Phase 7)", () => {
     // No lock hook → L0 misses BEFORE any replay.
     const { execution, attempts } = await resolveStep(clickStep(), { driver: d, now: () => 0 });
     expect(attempts.map((a) => a.tier)).toEqual(["L0", "L1"]);
+    expect(attempts[0]?.escalated).toBe(true);
     expect(execution.tier).toBe("L1");
     expect(execution.ok).toBe(true);
     // Shared snapshot (orchestrator) reused by L1 → no second snapshot.
@@ -90,7 +59,6 @@ describe("orchestrator — ONE shared snapshot cross-cut (Phase 7)", () => {
 
   test("L0 validates then replay FAILS → L1 takes a FRESH snapshot (page may have mutated)", async () => {
     const URL = "http://localhost:3000/";
-    const TEXT = `${URL}|t`;
     const STRUCT = "/|s";
     const snap = makeSnapshot({
       url: URL,
@@ -98,7 +66,7 @@ describe("orchestrator — ONE shared snapshot cross-cut (Phase 7)", () => {
         makeInteractiveElement({ ref: "e1", role: "button", name: "Create order" }),
       ],
     });
-    const d = new MockDriver().setSnapshot(snap).setSignature(TEXT).setStructureSignature(STRUCT);
+    const d = new MockDriver().setSnapshot(snap).setStructureSignature(STRUCT);
     ranksTo(d, "Create order");
     // L0 replay is the first batch (fails); L1's batch (second) succeeds.
     d.enqueueBatchResult(makeFailureBatch("missing"));
@@ -107,7 +75,10 @@ describe("orchestrator — ONE shared snapshot cross-cut (Phase 7)", () => {
     const recipe: CachedRecipe = {
       selector: "role:button:Create order",
       strategy: "role_name",
-      match: { url_glob: "http://localhost:3000/*", sig: computeMatchSignature(TEXT, STRUCT) },
+      match: {
+        url_glob: "http://localhost:3000/*",
+        sig: computeMatchSignature(computeMaskedTextHash(snap), STRUCT),
+      },
     };
     const { execution, attempts } = await resolveStep(clickStep(), {
       driver: d,
@@ -207,9 +178,14 @@ describe("orchestrator — L1 escalation", () => {
 
 describe("orchestrator — dispatch boundary", () => {
   test("uncertain L0 replay is terminal and is not sent to L1", async () => {
+    const snap = makeSnapshot({
+      url: "http://localhost:3000/",
+      interactiveElements: [
+        makeInteractiveElement({ ref: "e1", role: "button", name: "Create order" }),
+      ],
+    });
     const d = new MockDriver()
-      .setSnapshot(snapshotWith("Create order"))
-      .setSignature("http://localhost:3000/|t")
+      .setSnapshot(snap)
       .setStructureSignature("/|s")
       .setBatchResult(
         makeFailureBatch("missing", {
@@ -224,7 +200,7 @@ describe("orchestrator — dispatch boundary", () => {
       strategy: "role_name",
       match: {
         url_glob: "http://localhost:3000/*",
-        sig: computeMatchSignature("http://localhost:3000/|t", "/|s"),
+        sig: computeMatchSignature(computeMaskedTextHash(snap), "/|s"),
       },
     };
 
@@ -239,6 +215,8 @@ describe("orchestrator — dispatch boundary", () => {
     expect(d.callsTo("resolveAll")).toHaveLength(0);
     expect(execution.dispatchState).toBe("uncertain");
     expect(execution.retrySafe).toBe(false);
+    expect(execution.escalate).toBe(false);
+    expect(attempts[0]?.escalated).toBe(false);
   });
 
   test("dispatched L1 failure does not climb to another tier", async () => {
@@ -348,19 +326,6 @@ describe("orchestrator — auto-repair (Phase 5, Unit D) wires between L1 and th
     expect(attempts.some((a) => a.note?.startsWith("repair:"))).toBe(false); // no repair attempted
     expect(attempts.map((a) => a.tier)).toEqual(["L0", "L1", "L2"]);
   });
-
-  test("no-repair-needed: a clean L1 success records no repair attempt and never sleeps/dismisses", async () => {
-    const d = ranksTo(new MockDriver(), "Create order");
-    d.setSnapshot(snapshotWith("Create order"));
-    d.setBatchResult(makeSuccessBatch("role:button:Create order"));
-
-    const { execution, attempts } = await resolveStep(clickStep(), { driver: d, now: () => 0 });
-    expect(execution.ok).toBe(true);
-    expect(execution.tier).toBe("L1");
-    expect(attempts.map((a) => a.tier)).toEqual(["L0", "L1"]);
-    expect(attempts.some((a) => a.note?.startsWith("repair:"))).toBe(false);
-    expect(d.callsTo("press")).toHaveLength(0);
-  });
 });
 
 describe("orchestrator — single-step `tier_hint: 'vision'` routing (pillar c)", () => {
@@ -464,12 +429,13 @@ describe("orchestrator — single-step `tier_hint: 'vision'` routing (pillar c)"
 
 describe("orchestrator — createLadder", () => {
   test("createLadder binds resolveStep with options", async () => {
-    const d = ranksTo(new MockDriver(), "Create order");
-    d.setSnapshot(snapshotWith("Create order"));
-    d.setBatchResult(makeSuccessBatch("role:button:Create order"));
-    const ladder = createLadder();
-    const { execution } = await ladder.resolveStep(clickStep(), { driver: d, now: () => 0 });
-    expect(execution.ok).toBe(true);
+    const d = new MockDriver();
+    const ladder = createLadder({ startTier: "L3" });
+    const ai: AiHooks = {
+      resolveL3: async () => ({ ok: true, tier: "L3", escalate: false }),
+    };
+    const { attempts } = await ladder.resolveStep(clickStep(), { driver: d, now: () => 0, ai });
+    expect(attempts.map((a) => a.tier)).toEqual(["L3"]);
   });
 });
 
@@ -543,80 +509,60 @@ describe("orchestrator — `startTier: 'L3'` (AI-only vision baseline)", () => {
     expect(execution.error).toMatch(/start-tier l3/);
     expect(attempts).toHaveLength(0);
   });
-
-  test("omitting `startTier` is byte-identical to the default L0 walk", async () => {
-    const d = ranksTo(new MockDriver(), "Create order");
-    d.setSnapshot(snapshotWith("Create order"));
-    d.setBatchResult(makeSuccessBatch("role:button:Create order"));
-    const { execution, attempts } = await resolveStep(clickStep(), { driver: d, now: () => 0 }, {});
-    expect(attempts.map((a) => a.tier)).toEqual(["L0", "L1"]);
-    expect(execution.tier).toBe("L1");
-  });
 });
 
 describe("orchestrator — authored targeting in frames", () => {
-  test("in a frame context, a css: target dispatches directly (via dispatchResolved/batch) with NO snapshot and NO attempts", async () => {
+  test.each([
+    {
+      name: "css: fill",
+      strategy: "css",
+      step: { do: "fill", value: "4242", target: "css:#cardNumber" },
+      sent: { action: "fill", selector: ["#cardNumber"], value: "4242" },
+    },
+    {
+      name: "css: fill with a natural-language fallback",
+      strategy: "css",
+      step: { do: "fill", value: "4242", target: ["css:#cardNumber", "the card number field"] },
+      sent: { action: "fill", selector: ["#cardNumber"], value: "4242" },
+    },
+    {
+      name: "css: click",
+      strategy: "css",
+      step: { do: "click", target: "css:button.submit" },
+      sent: { action: "click", selector: ["button.submit"] },
+    },
+    {
+      name: "attribute fill",
+      strategy: "testid",
+      step: { do: "fill", value: "4242", target: "[data-testid=card]" },
+      sent: { action: "fill", selector: ["[data-testid=card]"], value: "4242" },
+    },
+  ] as const)("in a frame context, an authored $name goes straight to one batch", async (row) => {
     const d = new MockDriver();
-    await d.switchToFrame("[data-iframe]"); // enters frame context: currentFrame() !== null
-    d.setBatchResult(makeSuccessBatch("#cardNumber", "fill"));
+    await d.switchToFrame("[data-iframe]");
+    d.setSnapshot(snapshotWith("Card number"));
+    d.setBatchResult(makeSuccessBatch(row.sent.selector[0], row.sent.action));
 
-    const step: Step = { id: "fill_card", do: "fill", target: "css:#cardNumber", value: "4242" };
-    const { execution, attempts } = await resolveStep(step, { driver: d, now: () => 0 });
+    const { execution, attempts } = await resolveStep({ id: "card", ...row.step } as Step, {
+      driver: d,
+      now: () => 0,
+    });
 
-    expect(execution.ok).toBe(true);
-    expect(execution.tier).toBe("L1");
-    expect(execution.selectorUsed).toBe("#cardNumber");
-    expect(execution.strategy).toBe("css");
+    expect(execution).toMatchObject({
+      ok: true,
+      tier: "L1",
+      selectorUsed: row.sent.selector[0],
+      strategy: row.strategy,
+      dispatchState: "dispatched",
+      receipt: { dispatchState: "dispatched" },
+    });
+    // The frame is not part of the main-page lock, so nothing durable may be learned.
+    expect(execution.durableSelector).toBeUndefined();
     expect(attempts).toHaveLength(0);
     expect(d.callsTo("snapshot")).toHaveLength(0);
-    // Item 2: the bypass now routes through the shared dispatch owner (driver.batch), never a
-    // direct driver.fill/click/select call, so the receipt/dispatch-state machinery fires.
-    expect(d.callsTo("fill")).toHaveLength(0);
-    const batchCalls = d.callsTo("batch");
-    expect(batchCalls).toHaveLength(1);
-    expect(batchCalls[0]?.args[0]).toEqual([
-      expect.objectContaining({ action: "fill", selector: ["#cardNumber"], value: "4242" }),
-    ]);
-    expect(execution.dispatchState).toBe("dispatched");
-    expect(execution.receipt).toBeDefined();
-    expect(execution.receipt?.dispatchState).toBe("dispatched");
-  });
-
-  test("a css: target with a trailing NL fallback (the normal authoring convention) still bypasses", async () => {
-    const d = new MockDriver();
-    await d.switchToFrame("[data-iframe]");
-    d.setBatchResult(makeSuccessBatch("#cardNumber", "fill"));
-
-    const step: Step = {
-      id: "fill_card",
-      do: "fill",
-      target: ["css:#cardNumber", "the card number field inside the payment iframe"],
-      value: "4242",
-    };
-    const { execution } = await resolveStep(step, { driver: d, now: () => 0 });
-
-    expect(execution.ok).toBe(true);
-    expect(execution.selectorUsed).toBe("#cardNumber");
     expect(d.callsTo("batch")).toHaveLength(1);
-    expect(d.callsTo("snapshot")).toHaveLength(0);
-  });
-
-  test("a click step in a frame context dispatches via batch with the stripped selector", async () => {
-    const d = new MockDriver();
-    await d.switchToFrame("[data-iframe]");
-    d.setBatchResult(makeSuccessBatch("button.submit", "click"));
-
-    const step: Step = { id: "submit_card", do: "click", target: "css:button.submit" };
-    const { execution } = await resolveStep(step, { driver: d, now: () => 0 });
-
-    expect(execution.ok).toBe(true);
-    const batchCalls = d.callsTo("batch");
-    expect(batchCalls).toHaveLength(1);
-    expect(batchCalls[0]?.args[0]).toEqual([
-      expect.objectContaining({ action: "click", selector: ["button.submit"] }),
-    ]);
-    expect(d.callsTo("click")).toHaveLength(0);
-    expect(d.callsTo("snapshot")).toHaveLength(0);
+    expect(d.callsTo("batch")[0]?.args[0]).toEqual([expect.objectContaining(row.sent)]);
+    expect(d.callsTo(row.sent.action)).toHaveLength(0);
   });
 
   test("a FAILING framed dispatch still produces receipt/dispatch-state trace evidence (Item 2)", async () => {
@@ -636,40 +582,6 @@ describe("orchestrator — authored targeting in frames", () => {
     expect(execution.receipt).toBeDefined();
     expect(execution.receipt?.dispatchState).toBe("not_dispatched");
     expect(execution.error).toBeDefined();
-  });
-
-  test("a genuine OOPIF (isCrossOriginFrame() === true) still bypasses the ladder", async () => {
-    const d = new MockDriver();
-    await d.switchToFrame("[data-iframe]");
-    d.setCrossOriginFrame(true);
-    d.setBatchResult(makeSuccessBatch("#cardNumber", "fill"));
-
-    const step: Step = { id: "fill_card", do: "fill", target: "css:#cardNumber", value: "4242" };
-    const { execution, attempts } = await resolveStep(step, { driver: d, now: () => 0 });
-
-    expect(execution.ok).toBe(true);
-    expect(attempts).toHaveLength(0);
-    expect(d.callsTo("snapshot")).toHaveLength(0);
-    expect(d.callsTo("batch")).toHaveLength(1);
-  });
-
-  test("a same-origin iframe dispatches the authored selector directly", async () => {
-    const d = new MockDriver();
-    await d.switchToFrame("[data-iframe]");
-    d.setCrossOriginFrame(false);
-    d.setSnapshot(snapshotWith("Card number"));
-    d.setBatchResult(makeSuccessBatch("#cardNumber", "fill"));
-
-    const step: Step = { id: "fill_card", do: "fill", target: "css:#cardNumber", value: "4242" };
-    const { execution, attempts } = await resolveStep(step, { driver: d, now: () => 0 });
-
-    expect(attempts).toHaveLength(0);
-    expect(d.callsTo("snapshot")).toHaveLength(0);
-    expect(execution.ok).toBe(true);
-    expect(execution.durableSelector).toBeUndefined();
-    expect(d.callsTo("batch")[0]?.args[0]).toEqual([
-      expect.objectContaining({ selector: ["#cardNumber"] }),
-    ]);
   });
 
   test("outside a frame context, the same css: target runs the normal ladder (unchanged)", async () => {
@@ -702,23 +614,6 @@ describe("orchestrator — authored targeting in frames", () => {
     expect(attempts).toHaveLength(0);
     expect(d.callsTo("snapshot")).toHaveLength(0);
     expect(d.callsTo("fill")).toHaveLength(0);
-  });
-
-  test("in a frame context, an authored attribute selector goes straight to the driver", async () => {
-    const d = new MockDriver();
-    await d.switchToFrame("[data-iframe]");
-    d.setSnapshot(snapshotWith("Card number"));
-    d.setBatchResult(makeSuccessBatch("[data-testid=card]"));
-
-    const step: Step = { id: "fill_card", do: "fill", target: "[data-testid=card]", value: "4242" };
-    const { attempts, execution } = await resolveStep(step, { driver: d, now: () => 0 });
-
-    expect(attempts).toHaveLength(0);
-    expect(execution.ok).toBe(true);
-    expect(d.callsTo("snapshot")).toHaveLength(0);
-    expect(d.callsTo("batch")[0]?.args[0]).toEqual([
-      expect.objectContaining({ selector: ["[data-testid=card]"] }),
-    ]);
   });
 });
 

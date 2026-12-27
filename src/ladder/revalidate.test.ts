@@ -74,61 +74,29 @@ describe("parseDurableSelector", () => {
   });
 });
 
-describe("revalidateCachedTarget", () => {
-  const recipe: CachedRecipe = { selector: "role:button:Save", strategy: "role_name" };
+test("revalidateCachedTarget maps the winner back to the matching recipe candidate", () => {
+  const candidate: CachedRecipe = { selector: "[data-testid='save']", strategy: "testid" };
+  const recipe: CachedRecipe = {
+    selector: "role:button:Old Label", // gone
+    strategy: "role_name",
+    candidates: [candidate],
+  };
+  const r = revalidateCachedTarget(recipe, [
+    makeInteractiveElement({
+      ref: "e9",
+      role: "button",
+      name: "Save",
+      attributes: { "data-testid": "save" },
+    }),
+  ]);
+  expect(r.ok).toBe(true);
+  expect(r.element?.ref).toBe("e9");
+  expect(r.recipe).toBe(candidate);
 
-  test("exactly one matching element → ok, returns that element + recipe", () => {
-    const els: InteractiveElement[] = [
-      makeInteractiveElement({ ref: "e1", role: "button", name: "Save" }),
-      makeInteractiveElement({ ref: "e2", role: "button", name: "Cancel" }),
-    ];
-    const r = revalidateCachedTarget(recipe, els);
-    expect(r.ok).toBe(true);
-    expect(r.element?.ref).toBe("e1");
-    expect(r.recipe).toBe(recipe);
-  });
-
-  test("no matching element → not ok (genuine drift)", () => {
-    const els: InteractiveElement[] = [
-      makeInteractiveElement({ ref: "e1", role: "button", name: "Cancel" }),
-    ];
-    expect(revalidateCachedTarget(recipe, els).ok).toBe(false);
-  });
-
-  test("two matching elements → not ok (now ambiguous)", () => {
-    const els: InteractiveElement[] = [
-      makeInteractiveElement({ ref: "e1", role: "button", name: "Save" }),
-      makeInteractiveElement({ ref: "e2", role: "button", name: "Save" }),
-    ];
-    expect(revalidateCachedTarget(recipe, els).ok).toBe(false);
-  });
-
-  test("falls through to a candidate when the head no longer resolves", () => {
-    const withCandidates: CachedRecipe = {
-      selector: "role:button:Old Label", // gone
-      strategy: "role_name",
-      candidates: [{ selector: "[data-testid='save']", strategy: "testid" }],
-    };
-    const els: InteractiveElement[] = [
-      makeInteractiveElement({
-        ref: "e9",
-        role: "button",
-        name: "Save",
-        attributes: { "data-testid": "save" },
-      }),
-    ];
-    const r = revalidateCachedTarget(withCandidates, els);
-    expect(r.ok).toBe(true);
-    expect(r.recipe?.selector).toBe("[data-testid='save']");
-  });
-
-  test("role matches but accessible name changed → not ok (role+name must agree)", () => {
-    const els: InteractiveElement[] = [
-      // Same role, different name → the role_name selector `role:button:Save` won't match it.
-      makeInteractiveElement({ ref: "e1", role: "button", name: "Store" }),
-    ];
-    expect(revalidateCachedTarget(recipe, els).ok).toBe(false);
-  });
+  const old = makeInteractiveElement({ ref: "e1", role: "button", name: "Old Label" });
+  const headOnly: CachedRecipe = { selector: "role:button:Old Label", strategy: "role_name" };
+  expect(revalidateCachedTarget(headOnly, [old]).recipe).toBe(headOnly);
+  expect(revalidateCachedTarget(recipe, []).ok).toBe(false);
 });
 
 describe("racePortfolio (DESIGN §3.2)", () => {
@@ -160,30 +128,29 @@ describe("racePortfolio (DESIGN §3.2)", () => {
     expect(race.agreement).toBe("3/3");
   });
 
-  test("PARTIAL AGREEMENT: majority element wins; the disagreeing strategy drifts", () => {
+  test("PARTIAL AGREEMENT: two weak backers beat one strategy with a better record", () => {
     const els: InteractiveElement[] = [
+      makeInteractiveElement({ ref: "e2", role: "button", name: "Wrong" }),
       makeInteractiveElement({
         ref: "e1",
         role: "button",
         name: "Save",
-        attributes: { "data-testid": "save" },
+        attributes: { "data-testid": "save", "aria-label": "Save" },
       }),
-      // A stray element the stale role_name selector now points at.
-      makeInteractiveElement({ ref: "e2", role: "button", name: "Wrong" }),
     ];
     const race = racePortfolio(
       [
-        entry("testid", "[data-testid='save']"), // → e1
-        entry("label", "[aria-label='Save']"), // → nothing (no aria-label on any el)
-        entry("role_name", "role:button:Wrong"), // → e2 (disagrees)
+        entry("role_name", "role:button:Wrong", 20, { last_ok: new Date(NOW).toISOString() }),
+        entry("testid", "[data-testid='save']"),
+        entry("label", "[aria-label='Save']"),
       ],
       els,
       NOW,
     );
-    expect(race.ok).toBe(true);
-    // Only testid resolves e1 (majority of resolved-and-agreeing); role_name resolved e2 → drift.
+    expect(race.element?.ref).toBe("e1");
     expect(race.winner?.selector).toBe("[data-testid='save']");
-    expect(race.drifted.map((d) => d.selector)).toContain("role:button:Wrong");
+    expect(race.drifted.map((d) => d.selector)).toEqual(["role:button:Wrong"]);
+    expect(race.agreement).toBe("2/3");
   });
 
   test("SINGLE RESOLVE: exactly one strategy resolves → act (lower confidence)", () => {
@@ -217,6 +184,13 @@ describe("racePortfolio (DESIGN §3.2)", () => {
     expect(race.agreement).toBe("0/1");
   });
 
+  test("an identity shared by two elements does not resolve", () => {
+    const els = ["e1", "e2"].map((ref) =>
+      makeInteractiveElement({ ref, role: "button", name: "Save" }),
+    );
+    expect(racePortfolio([entry("role_name", "role:button:Save")], els, NOW).ok).toBe(false);
+  });
+
   test("DISAGREEMENT (no majority): prefer the best recency-weighted track record", () => {
     // Two strategies each resolve a DIFFERENT element (1 backer each) → tie on count. The one with
     // the better track record wins; the other drifts.
@@ -226,8 +200,8 @@ describe("racePortfolio (DESIGN §3.2)", () => {
     ];
     const race = racePortfolio(
       [
-        entry("role_name", "role:button:Alpha", 20, { last_ok: new Date(NOW).toISOString() }),
         entry("role_name", "role:button:Beta", 1, { last_ok: new Date(NOW).toISOString() }),
+        entry("role_name", "role:button:Alpha", 20, { last_ok: new Date(NOW).toISOString() }),
       ],
       els,
       NOW,

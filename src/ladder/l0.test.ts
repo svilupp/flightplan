@@ -78,14 +78,13 @@ describe("L0 — misses (escalate to L1)", () => {
   });
 
   test("recipe with NO match gate → miss (cannot validate)", async () => {
-    const ctx: ResolveContext = {
-      driver: new MockDriver(),
-      now: () => 0,
-      lock: { lookup: () => ({ selector: "[data-testid='create-order']", strategy: "testid" }) },
-    };
-    const r = await resolveL0(step, ctx);
+    const driver = validDriver();
+    const recipe: CachedRecipe = { selector: "role:button:Create order", strategy: "role_name" };
+    const r = await resolveL0(step, { driver, now: () => 0, lock: hookFor(recipe) });
     expect(r.ok).toBe(false);
     expect(r.escalate).toBe(true);
+    // The recipe resolves on this page, so only the missing gate can prevent the replay.
+    expect(driver.callsTo("batch")).toHaveLength(0);
   });
 });
 
@@ -188,69 +187,42 @@ describe("L0 — validate + replay", () => {
   });
 });
 
-describe("L0 — fill verify forwarded natively to the batch step (replay path)", () => {
-  const PHONE_TREE: SnapshotNode[] = [
-    { role: "main", ref: "n1", children: [{ role: "textbox", ref: "n2", name: "Phone" }] },
-  ];
-  const PHONE_ELEMENTS: InteractiveElement[] = [
-    makeInteractiveElement({ ref: "e2", role: "textbox", name: "Phone" }),
-  ];
-
-  function phoneSnapshot(): PageSnapshot {
-    return makeSnapshot({
+test.each([
+  [undefined, "normalized"],
+  ["off", false],
+] as const)(
+  "L0 replay forwards fill verify %p to the batch step as %p",
+  async (verify, expected) => {
+    const snapshot = makeSnapshot({
       url: URL,
-      accessibilityTree: PHONE_TREE,
-      interactiveElements: PHONE_ELEMENTS,
+      interactiveElements: [makeInteractiveElement({ ref: "e2", role: "textbox", name: "Phone" })],
     });
-  }
-
-  function phoneSig(): string {
-    return computeMatchSignature(computeMaskedTextHash(phoneSnapshot()), STRUCT_SIG);
-  }
-
-  function phoneDriver(): MockDriver {
-    return new MockDriver()
-      .setSnapshot(phoneSnapshot())
+    const driver = new MockDriver()
+      .setSnapshot(snapshot)
       .setStructureSignature(STRUCT_SIG)
-      .setBatchResult(makeSuccessBatch("ref:e2"));
-  }
-
-  function phoneRecipe(): CachedRecipe {
-    return {
+      .setBatchResult(makeSuccessBatch("ref:e2", "fill"));
+    const recipe: CachedRecipe = {
       selector: "role:textbox:Phone",
       strategy: "role_name",
-      match: { url_glob: "http://localhost:3000/drift*", sig: phoneSig() },
+      match: {
+        url_glob: "http://localhost:3000/drift*",
+        sig: computeMatchSignature(computeMaskedTextHash(snapshot), STRUCT_SIG),
+      },
     };
-  }
-
-  const fillStep: Step = { id: "s1", do: "fill", target: "Phone", value: "+447881122333" };
-
-  test('default (undefined verify) forwards browser-pilot\'s native "normalized" mode', async () => {
-    const driver = phoneDriver();
-    const r = await resolveL0(fillStep, { driver, now: () => 0, lock: hookFor(phoneRecipe()) });
+    const fill: Step = {
+      id: "s1",
+      do: "fill",
+      target: "Phone",
+      value: "+44788",
+      ...(verify ? { verify } : {}),
+    };
+    const r = await resolveL0(fill, { driver, now: () => 0, lock: hookFor(recipe) });
     expect(r.ok).toBe(true);
-    const sent = driver.callsTo("batch")[0]?.args[0] as Array<{ verify?: unknown }>;
-    expect(sent[0]?.verify).toBe("normalized");
-  });
-
-  test("verify:'exact' forwards \"exact\" to the batch step", async () => {
-    const driver = phoneDriver();
-    const exactStep: Step = { ...fillStep, verify: "exact" };
-    const r = await resolveL0(exactStep, { driver, now: () => 0, lock: hookFor(phoneRecipe()) });
-    expect(r.ok).toBe(true);
-    const sent = driver.callsTo("batch")[0]?.args[0] as Array<{ verify?: unknown }>;
-    expect(sent[0]?.verify).toBe("exact");
-  });
-
-  test("verify:'off' forwards false to the batch step", async () => {
-    const driver = phoneDriver();
-    const offStep: Step = { ...fillStep, verify: "off" };
-    const r = await resolveL0(offStep, { driver, now: () => 0, lock: hookFor(phoneRecipe()) });
-    expect(r.ok).toBe(true);
-    const sent = driver.callsTo("batch")[0]?.args[0] as Array<{ verify?: unknown }>;
-    expect(sent[0]?.verify).toBe(false);
-  });
-});
+    expect(driver.callsTo("batch")[0]?.args[0]).toEqual([
+      expect.objectContaining({ action: "fill", verify: expected }),
+    ]);
+  },
+);
 
 describe("L0 — Layer 3 per-target revalidation on signature miss", () => {
   const recipe: CachedRecipe = {

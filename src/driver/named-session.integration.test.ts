@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { launch } from "chrome-launcher";
 import { resolveConfigWithDefaults } from "../config/resolve.ts";
 import { runFlow } from "../runner/runner.ts";
+import { DEFAULT_CHROME_FLAGS } from "./connect-resolution.ts";
 import {
   type NamedSessionBorrow,
   namedSessionDriverFactory,
@@ -46,12 +47,7 @@ browserTest(
     const sessionDirectory = join(homedir(), ".browser-pilot", "sessions", session);
     await mkdir(join(dir, "profile"));
     const chrome = await launch({
-      chromeFlags: [
-        "--headless=new",
-        "--disable-gpu",
-        "--no-first-run",
-        "--no-default-browser-check",
-      ],
+      chromeFlags: [...DEFAULT_CHROME_FLAGS],
       userDataDir: join(dir, "profile"),
     });
     let connections = 0;
@@ -61,6 +57,7 @@ browserTest(
       r.json(),
     )) as { webSocketDebuggerUrl: string };
     const proxy = Bun.serve<{ upstream: WebSocket; queue: string[] }>({
+      hostname: "127.0.0.1",
       port: 0,
       fetch(request, server) {
         const upstream = new WebSocket(version.webSocketDebuggerUrl);
