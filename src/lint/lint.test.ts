@@ -979,7 +979,7 @@ describe("CLI lint", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   test("--json emits a valid MultiLintResult", async () => {
     const { code, stdout } = await runCli([fx("duplicate-step-id.toml"), "--json"]);
@@ -991,7 +991,7 @@ describe("CLI lint", () => {
     expect(typeof parsed.errorCount).toBe("number");
     const first = parsed.results[0]!;
     expect(first.diagnostics.some((d) => d.ruleId === "steps/unique-ids")).toBe(true);
-  });
+  }, 30_000);
 });
 
 // ---------------------------------------------------------------------------

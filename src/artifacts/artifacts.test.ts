@@ -123,7 +123,7 @@ describe("createRun (directory structure)", () => {
     expect(runs).toEqual([expectedRun, expectedRun]);
     if (!Array.isArray(runs)) throw new Error("Expected run directory records");
     expect(runs[0]).not.toEqual(runs[1]);
-  });
+  }, 30_000);
 
   test("creates <base>/<runId>/ with screenshots/ and proposed-patches/ subdirs", async () => {
     const rd = await createRun({

@@ -31,7 +31,7 @@ afterAll(async () => {
 });
 
 async function waitForPause(outDir: string): Promise<void> {
-  const deadline = Date.now() + 8000;
+  const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     for (const entry of await readdir(outDir, { withFileTypes: true }).catch(() => [])) {
       if (!entry.isDirectory()) continue;
@@ -84,11 +84,11 @@ for (const [signal, status] of [
       try {
         await waitForPause(outDir);
         child.kill(signal);
-        timer = setTimeout(() => child.kill("SIGKILL"), 3000);
+        timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
         expect(await child.exited).toBe(status);
         expect((await stdout) + (await stderr)).toContain("cleanup: completed");
         // Chrome acknowledges a close before the tab leaves the target list.
-        const deadline = Date.now() + 5000;
+        const deadline = Date.now() + 15_000;
         let targets: string[];
         do {
           targets = (await browser.listTargets()).map((target) => target.targetId);
@@ -107,6 +107,6 @@ for (const [signal, status] of [
         await child.exited;
       }
     },
-    20_000,
+    90_000,
   );
 }

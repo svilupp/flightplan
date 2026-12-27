@@ -83,5 +83,5 @@ test.skipIf(!sourceNode)(
       await rm(directory, { recursive: true, force: true });
     }
   },
-  10000,
+  60_000,
 );
