@@ -3,7 +3,7 @@
 ## [0.8.0] - 2026-12-27
 
 - Require browser-pilot `^0.11.0`.
-- Retake a page snapshot when the page navigates during the read, instead of ending the flow with an error.
+- Retry snapshot navigation conflicts for up to 3 seconds. Assertions wait for a stable observation within their own deadline.
 
 ## [0.7.0] - 2026-12-15
 

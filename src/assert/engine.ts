@@ -137,7 +137,7 @@ export async function runAssertion(
       when: assertionPhase(assertion),
     };
   }
-  result.outcome = result.pass ? "pass" : "fail";
+  result.outcome ??= result.pass ? "pass" : "fail";
   // Stamp the resolved phase (the evaluator defaults it to 'after').
   result.when = assertionPhase(assertion);
   result.purpose = assertionPurpose(assertion);

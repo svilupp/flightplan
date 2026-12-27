@@ -49,6 +49,7 @@ import { normalizeBatchResult } from "./dispatch-metadata.ts";
 import { KeyboardPreflightError } from "./keyboard.ts";
 import { clickStep, NavigationFailure, pressStep, submitOptions } from "./navigation.ts";
 import { InvalidSelectorError, normalizeSelectorArg } from "./normalize-selector.ts";
+import { retrySnapshotConflict } from "./snapshot-retry.ts";
 import type {
   ActionOpts,
   BatchOptions,
@@ -994,8 +995,10 @@ export class BrowserPilotDriver implements Driver {
       if (names.length > 0) bpOpts.attributeNames = names;
     }
     const takeSnapshot = (): Promise<PageSnapshot> =>
-      retrySnapshotConflict(() =>
-        Object.keys(bpOpts).length > 0 ? page.snapshot(bpOpts) : page.snapshot(),
+      retrySnapshotConflict(
+        () => (Object.keys(bpOpts).length > 0 ? page.snapshot(bpOpts) : page.snapshot()),
+        opts?.retryTimeoutMs,
+        this.hostOptions.acquisitionContext,
       );
 
     // FRAME-SAFE SNAPSHOT. browser-pilot's `snapshot()` reads the TOP-document accessibility tree
@@ -1027,8 +1030,10 @@ export class BrowserPilotDriver implements Driver {
     const mergedNames = dedupeAttributeNames(this.resolveAttributes, opts?.testIdAttributes);
     const effectiveOpts =
       mergedNames.length > 0 ? { ...opts, testIdAttributes: mergedNames } : opts;
-    const ranked = await retrySnapshotConflict(() =>
-      effectiveOpts ? page.resolveAll(intent, effectiveOpts) : page.resolveAll(intent),
+    const ranked = await retrySnapshotConflict(
+      () => (effectiveOpts ? page.resolveAll(intent, effectiveOpts) : page.resolveAll(intent)),
+      undefined,
+      this.hostOptions.acquisitionContext,
     );
     // Map bp's `RankedCandidate` into the driver boundary shape field-for-field so the boundary
     // never leaks bp's type identity (the `_RankedCandidateMatchesBp` guard keeps this total).
@@ -1809,21 +1814,4 @@ export function withNavigationDefault(step: Step): Step {
 function firstStepSucceeded(result: BatchResult): boolean {
   const first = result.steps[0];
   return first ? first.success : result.success;
-}
-
-const SNAPSHOT_ATTEMPTS = 3;
-
-/**
- * browser-pilot rejects a snapshot when the page navigates while it is being read. Reading again
- * is safe because nothing was dispatched. The error class is not exported, so match its name.
- */
-async function retrySnapshotConflict<T>(read: () => Promise<T>): Promise<T> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await read();
-    } catch (error) {
-      const conflict = error instanceof Error && error.name === "SnapshotRefConflict";
-      if (!conflict || attempt === SNAPSHOT_ATTEMPTS) throw error;
-    }
-  }
 }

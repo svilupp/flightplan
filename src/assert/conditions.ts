@@ -51,6 +51,7 @@
 // (so `/checkout` matches `https://x/checkout?ok=1`). VALUE match is EXACT string equality.
 
 import { InvalidSelectorError } from "../driver/normalize-selector.ts";
+import { isSnapshotConflict } from "../driver/snapshot-retry.ts";
 import type {
   InteractiveElement,
   PageSnapshot,
@@ -69,6 +70,7 @@ import type { AssertionResult, ConditionOpts } from "./types.ts";
 /** What a single evaluation attempt yields: pass/fail + a per-attempt message. */
 interface Probe {
   pass: boolean;
+  unknown?: boolean;
   /** Observed-state message, recomputed each poll; surfaced on timeout. */
   message: string;
 }
@@ -85,7 +87,8 @@ type SnapshotSource = () => Promise<PageSnapshot>;
 function makeSnapshotSource(driver: ConditionOpts["driver"]): SnapshotSource {
   let cached: Promise<PageSnapshot> | undefined;
   return () => {
-    cached ??= driver.snapshot();
+    // Each poll owns one observation, including when the caller uses a zero timeout.
+    cached ??= driver.snapshot({ retryTimeoutMs: 0 });
     return cached;
   };
 }
@@ -112,9 +115,18 @@ async function poll(
   const deadline = start + timeoutMs;
   let probeExpired = false;
 
+  const observe = async (): Promise<Probe> => {
+    try {
+      return await probe(makeSnapshotSource(driver));
+    } catch (error) {
+      if (!isSnapshotConflict(error)) throw error;
+      return { pass: false, unknown: true, message: "page changed during observation" };
+    }
+  };
+
   const check = async (): Promise<Probe> => {
     // A zero timeout is a single observation, used by inspection without polling.
-    if (timeoutMs === 0) return probe(makeSnapshotSource(driver));
+    if (timeoutMs === 0) return observe();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired: Probe = {
       pass: false,
@@ -122,7 +134,7 @@ async function poll(
     };
     try {
       const result = await Promise.race([
-        Promise.resolve().then(() => probe(makeSnapshotSource(driver))),
+        observe(),
         new Promise<Probe>((resolve) => {
           timer = setTimeout(
             () => {
@@ -166,6 +178,7 @@ async function poll(
     return {
       type,
       pass,
+      ...(last.unknown ? { outcome: "unknown" } : {}),
       message: pass ? last.message : `${last.message} (timed out after ${timeoutMs}ms)`,
       durationMs: clock.now() - start,
       when: "after", // overwritten by the engine with the resolved phase

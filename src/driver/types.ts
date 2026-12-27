@@ -229,6 +229,8 @@ export type { ConnectAttachConfig, ConnectConfig, ConnectLaunchConfig } from "..
  */
 export interface SnapshotOpts {
   roles?: string[];
+  /** Time allowed for retrying navigation conflicts, up to 3000 ms. Zero takes one reading. */
+  retryTimeoutMs?: number;
   /** Opt-in DOM-attribute enrichment (Phase 7 Change 3a). Default off. */
   attributes?: boolean;
   /**

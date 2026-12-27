@@ -5,7 +5,11 @@ import { join } from "node:path";
 import { type Step, TargetNotFoundError, TimeoutError } from "browser-pilot";
 import { CookieStateError } from "browser-pilot/core";
 import { createGuardedDriver } from "../guard/driver.ts";
-import { BrowserPilotDriver, getBrowserPilotProvenance } from "./browser-pilot-driver.ts";
+import {
+  BrowserPilotDriver,
+  type BrowserPilotDriverOptions,
+  getBrowserPilotProvenance,
+} from "./browser-pilot-driver.ts";
 import { AuthStateUnavailableError } from "./connect-resolution.ts";
 import type { Page } from "./index.ts";
 import { KeyboardPreflightError } from "./keyboard.ts";
@@ -77,14 +81,18 @@ function keyboardFixture(foreground = false, focused = false) {
 }
 
 describe("snapshot conflicts during navigation", () => {
-  function conflictingDriver(conflicts: number, name = "SnapshotRefConflict") {
+  function conflictingDriver(
+    conflicts: number,
+    name = "SnapshotRefConflict",
+    options?: BrowserPilotDriverOptions,
+  ) {
     let reads = 0;
     const read = async <T>(value: T): Promise<T> => {
       reads++;
       if (reads <= conflicts) throw Object.assign(new Error("changed during capture"), { name });
       return value;
     };
-    const driver = new BrowserPilotDriver();
+    const driver = new BrowserPilotDriver(options);
     seedDriver(driver, {}, {
       getCurrentFrame: () => null,
       snapshot: () => read({ url: "https://example.test/next" }),
@@ -103,10 +111,30 @@ describe("snapshot conflicts during navigation", () => {
     expect(resolve.reads()).toBe(2);
   });
 
-  test("a page that never settles still reports the conflict", async () => {
+  test("reads again after more than three conflicts", async () => {
+    const snapshot = conflictingDriver(5);
+    expect((await snapshot.driver.snapshot()).url).toBe("https://example.test/next");
+    expect(snapshot.reads()).toBe(6);
+
+    const resolve = conflictingDriver(5);
+    expect(await resolve.driver.resolveAll("Save")).toEqual([]);
+    expect(resolve.reads()).toBe(6);
+  });
+
+  test("a single snapshot attempt reports the conflict without retrying", async () => {
     const { driver, reads } = conflictingDriver(Number.POSITIVE_INFINITY);
+    await expect(driver.snapshot({ retryTimeoutMs: 0 })).rejects.toMatchObject({
+      name: "SnapshotRefConflict",
+    });
+    expect(reads()).toBe(1);
+  });
+
+  test("the snapshot retry window respects a shorter run deadline", async () => {
+    const { driver, reads } = conflictingDriver(Infinity, "SnapshotRefConflict", {
+      acquisitionContext: { deadline: Date.now() + 90, signal: new AbortController().signal },
+    });
     await expect(driver.snapshot()).rejects.toMatchObject({ name: "SnapshotRefConflict" });
-    expect(reads()).toBe(3);
+    expect(reads()).toBeLessThanOrEqual(3);
   });
 
   test("other snapshot errors are not retried", async () => {
