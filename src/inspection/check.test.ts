@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { memoryFileSystem } from "../adapters/memory.ts";
 import { MockDriver, makeRankedCandidate, makeSnapshot } from "../driver/index.ts";
+import { snapshotConflict } from "../driver/snapshot-retry.ts";
 import type { ElementState } from "../driver/types.ts";
 import { lintText } from "../lint/lint.ts";
 import { checkFlow } from "./check.ts";
@@ -133,6 +134,16 @@ test("check evaluates entry conditions once, skips later ones and never guesses 
   expect(report.ok).toBe(false);
   // The failing condition asks to poll for 300 ms; inspection still reads each one once.
   expect(driver.callsTo("snapshot")).toHaveLength(2);
+});
+test("a page that changes while an entry condition is read is unknown, not failed", async () => {
+  const driver = new MockDriver().onSnapshot(() => {
+    throw snapshotConflict();
+  });
+  const report = await check(
+    '[[steps]]\nid="a"\ndo="wait"\nms=0\nassert=[{type="text",text="Orders",when="before"}]',
+    driver,
+  );
+  expect(report.items).toMatchObject([{ code: "ENTRY_EVIDENCE_UNAVAILABLE", status: "unknown" }]);
 });
 test("check reports unreadable evidence as unknown", async () => {
   const driver = new MockDriver().onElementState(() => {

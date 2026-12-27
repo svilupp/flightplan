@@ -9,6 +9,8 @@
 - Read iframe assertions from the selected frame, and wait for covers to clear before clicking.
 - Vision batches stop at the first unconfirmed step. `at_most_once` steps are never batched.
 - `--frozen` now reports drift in recipes from imported flows.
+- AI choosers accept only candidates they were offered.
+- Lint no longer mistakes names such as `.NET downloads` and `Products > Shoes` for CSS.
 
 ## [0.7.0] - 2026-12-15
 

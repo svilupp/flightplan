@@ -386,7 +386,7 @@ describe("runFlow path-repair — repeated-replan give-up bound", () => {
 // ---------------------------------------------------------------------------
 
 describe("runFlow path-repair — max_replans hard stop", () => {
-  test("max_replans:0 → inconclusive before any planner call; the diverged step's error names max_replans", async () => {
+  test("max_replans:0 → inconclusive before any planner call; the finished step is reported once", async () => {
     const { flowPath, outDir } = await writeFlow(TWO_STEP_FLOW);
     const lockPath = flowPath.replace(/\.toml$/i, ".lock.toml");
     await writeDivergingLock(lockPath);
@@ -413,9 +413,10 @@ describe("runFlow path-repair — max_replans hard stop", () => {
     expect(result.exitCode).toBe(3);
     // The run fail-fasts on the max_replans ceiling — no planner generate call was ever made.
     expect(calls).toHaveLength(0);
-    // The step that was mid-flight when the budget tripped records the max_replans error.
-    const budgetStep = result.summary.steps.find((s) => String(s.error).includes("max_replans"));
-    expect(budgetStep).toBeDefined();
+    expect(result.summary.inconclusive_reason).toContain("max_replans");
+    // The first step had already succeeded when the limit tripped.
+    expect(result.summary.steps).toHaveLength(1);
+    expect(result.summary.steps[0]).toMatchObject({ ok: true });
   });
 });
 

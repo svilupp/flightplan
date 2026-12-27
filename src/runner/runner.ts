@@ -2479,6 +2479,8 @@ async function runStepLoop(
       if (isBudgetExceeded(err)) {
         state.budgetExceeded = err.limit;
         state.aborted = true;
+        // The path check runs after the step is recorded. Its outcome stands; the run reports the limit.
+        if (stepRecorded) break;
         const detail = `budget exceeded: ${err.limit}`;
         await emitStepEnd(writers, step.id, false, clock.now() - stepStart, {
           healed: false,
